@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/device.jpg" width="340" alt="DeskBuddy — ESP32 desk dashboard in 3D printed stand">
+<img src="docs/device.jpg" width="340" alt="DeskBuddy ESP32 desk dashboard in a 3D printed stand">
 
 # DeskBuddy
 
@@ -47,18 +47,18 @@ Choose any 4 of these to show on your home screen:
 
 **Accents:** Standard · Cyan · Ice · White · Mint · Green · Blue · Purple · Pink · Orange · Amber · Red
 
-All theme changes apply instantly via the browser UI — no reflashing needed.
+All theme changes apply instantly via the browser UI, no reflashing needed.
 
 ### More
 
-- **Context clock** — show a second timezone on the clock card (great for remote teams)
-- **Eye break reminders** — 20-20-20 rule overlay every N minutes, auto-dismisses after 20 seconds
-- **Movement reminders** — "Time to move!" overlay every N minutes, tap to dismiss
-- **Auto-dimming** — sleep modes with touch-to-wake; configurable dim and off intervals
-- **NTP time sync** — timezone selection (UTC–UTC+12) with DST support for Europe, US, AU and more
-- **Metric / imperial** — switch units and date format without reflashing
-- **Nickname** — per-device label shown in the browser title bar
-- **OTA updates** — flash new firmware over WiFi from the browser, no USB after initial setup
+- **Context clock**: shows a second timezone on the clock card, great for remote teams
+- **Eye break reminders**: 20-20-20 rule overlay every N minutes, auto-dismisses after 20 seconds
+- **Movement reminders**: "Time to move!" overlay every N minutes, tap to dismiss
+- **Auto-dimming**: sleep modes with touch-to-wake, configurable dim and off intervals
+- **NTP time sync**: timezone selection (UTC to UTC+12) with DST support for Europe, US, AU and more
+- **Metric / imperial**: switch units and date format without reflashing
+- **Nickname**: per-device label shown in the browser title bar
+- **OTA updates**: flash new firmware over WiFi from the browser, no USB cable needed after the initial setup
 
 ---
 
@@ -85,8 +85,8 @@ pio run --target upload
 Or use the **Python configurator** (`python configurator.py`) for a browser-based build, flash, and OTA tool. After the initial USB flash, future updates can be pushed wirelessly.
 
 <div align="center">
-<img src="docs/configurator_features.png" width="700" alt="Configurator — Features tab">
-<img src="docs/configurator_settings.png" width="700" alt="Configurator — Settings tab">
+<img src="docs/configurator_features.png" width="700" alt="Configurator: Features tab">
+<img src="docs/configurator_settings.png" width="700" alt="Configurator: Settings tab">
 </div>
 
 ---
@@ -97,7 +97,7 @@ Or use the **Python configurator** (`python configurator.py`) for a browser-base
 |--------|-------------|
 | `pio run --target upload` (USB) | Initial setup, or after changing `secrets.h` |
 | Configurator "Flash via USB" (USB) | Same as above, with a browser UI |
-| Configurator "Flash OTA" (WiFi) | After initial setup — no USB cable needed |
+| Configurator "Flash OTA" (WiFi) | After initial setup, no USB cable needed |
 
 You can also upload a `.bin` manually at `http://<device-ip>/update`.
 
@@ -105,11 +105,11 @@ You can also upload a `.bin` manually at `http://<device-ip>/update`.
 
 ## Device web UI
 
-Open the device's IP address in any browser to change settings live — no reflash required:
+Open the device's IP address in any browser to change settings live. No reflash required:
 
 - Widget layout (drag and drop which 4 widgets appear on the home screen)
-- Theme — background, accent color, text color
-- Context clock — second timezone + short label
+- Theme: background, accent color, text color
+- Context clock: second timezone and short label
 - Location name, latitude, longitude
 - Timezone, units, date format
 - Focus timer presets
@@ -119,8 +119,8 @@ Open the device's IP address in any browser to change settings live — no refla
 - Home Assistant connection and sensor entity IDs
 
 <div align="center">
-<img src="docs/webui_widgets.png" width="700" alt="Device UI — widget customization and appearance">
-<img src="docs/webui_appearance.png" width="700" alt="Device UI — settings panel">
+<img src="docs/webui_widgets.png" width="700" alt="Device UI: widget customization and appearance">
+<img src="docs/webui_appearance.png" width="700" alt="Device UI: appearance and settings">
 </div>
 
 ---

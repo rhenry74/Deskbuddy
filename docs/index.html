@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>DeskBuddy — ESP32 Desk Companion</title>
+<title>DeskBuddy | ESP32 Desk Companion</title>
 <meta name="description" content="A compact ESP32 desk companion with live weather, Home Assistant integration, habit tracking, focus timer, and a browser-based configurator. Built for the Cheap Yellow Display.">
 <style>
 :root{
@@ -253,7 +253,7 @@ footer{background:var(--bg2);border-top:1px solid var(--border);padding:48px 32p
     <div class="hero-text">
       <div class="hero-label">ESP32-2432S028 · Open source · MIT</div>
       <h1 class="hero-title">Your desk,<br><span>always informed</span></h1>
-      <p class="hero-sub">A compact touchscreen dashboard for your desk. Live weather, Home Assistant sensors, habit tracking, focus timer, and a browser-based configurator — all running on a $10 ESP32 display.</p>
+      <p class="hero-sub">A compact touchscreen dashboard for your desk. Live weather, Home Assistant sensors, habit tracking, focus timer, and a browser-based configurator. Runs on a $10 ESP32 display.</p>
       <div class="hero-actions">
         <a class="btn-hero-primary" href="#getting-started">Get started →</a>
         <a class="btn-hero-secondary" href="https://github.com/RolfKoenders/Deskbuddy" target="_blank">
@@ -279,12 +279,12 @@ footer{background:var(--bg2);border-top:1px solid var(--border);padding:48px 32p
       <div class="pillar">
         <div class="pillar-icon">🌐</div>
         <div class="pillar-title">No cloud, no subscriptions</div>
-        <div class="pillar-desc">Weather from Open-Meteo. Home Assistant over LAN. Time from NTP. Everything runs on your local network — no accounts, no API keys for the basics.</div>
+        <div class="pillar-desc">Weather from Open-Meteo. Home Assistant over LAN. Time from NTP. Everything runs on your local network. No accounts, no API keys.</div>
       </div>
       <div class="pillar">
         <div class="pillar-icon">⚡</div>
         <div class="pillar-title">Configure without reflashing</div>
-        <div class="pillar-desc">Open the device IP in any browser to change themes, widget layout, HA sensors, timer presets, and more — live. OTA updates mean you never need to plug in a USB cable again.</div>
+        <div class="pillar-desc">Open the device IP in any browser to change themes, widget layout, HA sensors, timer presets, and more. Changes apply instantly. After the first flash, OTA means no more USB cables.</div>
       </div>
       <div class="pillar">
         <div class="pillar-icon">🔧</div>
@@ -300,16 +300,16 @@ footer{background:var(--bg2);border-top:1px solid var(--border);padding:48px 32p
   <div class="container">
     <div class="sec-label">What's included</div>
     <h2 class="sec-title">Everything built in</h2>
-    <p class="sec-sub">All features below ship in the firmware — no extra installs or accounts needed. Coming-soon features are on the roadmap.</p>
+    <p class="sec-sub">Everything here ships in the firmware. No extra installs, no accounts needed. Coming-soon features are on the roadmap.</p>
 
     <div style="margin-top:40px;">
-      <div class="feat-cat-head"><span class="feat-cat-label">Always included — base firmware</span><span class="feat-cat-line"></span></div>
+      <div class="feat-cat-head"><span class="feat-cat-label">Always included: base firmware</span><span class="feat-cat-line"></span></div>
       <div class="base-grid">
         <div class="base-card"><div class="base-dot"></div><div class="base-card-icon">🕐</div><div class="base-card-info"><div class="base-card-title">Clock & NTP</div><div class="base-card-note">Time, date, sunrise/sunset</div></div></div>
         <div class="base-card"><div class="base-dot"></div><div class="base-card-icon">🌤</div><div class="base-card-info"><div class="base-card-title">Weather</div><div class="base-card-note">Open-Meteo, no API key</div></div></div>
         <div class="base-card"><div class="base-dot"></div><div class="base-card-icon">⏱</div><div class="base-card-info"><div class="base-card-title">Focus timer</div><div class="base-card-note">6 configurable presets</div></div></div>
         <div class="base-card"><div class="base-dot"></div><div class="base-card-icon">📝</div><div class="base-card-info"><div class="base-card-title">Notes page</div><div class="base-card-note">Synced from web UI or API</div></div></div>
-        <div class="base-card"><div class="base-dot"></div><div class="base-card-icon">📶</div><div class="base-card-info"><div class="base-card-title">Status page</div><div class="base-card-note">WiFi, uptime, IP — tap ⓘ</div></div></div>
+        <div class="base-card"><div class="base-dot"></div><div class="base-card-icon">📶</div><div class="base-card-info"><div class="base-card-title">Status page</div><div class="base-card-note">WiFi, uptime, IP (tap ⓘ)</div></div></div>
         <div class="base-card"><div class="base-dot"></div><div class="base-card-icon">🎨</div><div class="base-card-info"><div class="base-card-title">Theme system</div><div class="base-card-note">12 accents, 10 backgrounds</div></div></div>
         <div class="base-card"><div class="base-dot"></div><div class="base-card-icon">🧩</div><div class="base-card-info"><div class="base-card-title">Widget layout</div><div class="base-card-note">Drag & drop in web UI</div></div></div>
       </div>
@@ -330,34 +330,34 @@ footer{background:var(--bg2);border-top:1px solid var(--border);padding:48px 32p
       <div class="screen-wrap">
         <div class="screen-bar">
           <div class="screen-dots"><div class="screen-dot" style="background:#f87171"></div><div class="screen-dot" style="background:#fbbf24"></div><div class="screen-dot" style="background:#34d399"></div></div>
-          <div class="screen-url">localhost:5000 — Features</div>
+          <div class="screen-url">localhost:5000 · Features</div>
         </div>
-        <img src="configurator_features.png" alt="Configurator — Features tab showing module cards">
-        <div class="screen-label">Configurator — feature overview with links to device UI</div>
+        <img src="configurator_features.png" alt="Configurator features tab showing module cards">
+        <div class="screen-label">Configurator: feature overview with links to device UI</div>
       </div>
       <div class="screen-wrap">
         <div class="screen-bar">
           <div class="screen-dots"><div class="screen-dot" style="background:#f87171"></div><div class="screen-dot" style="background:#fbbf24"></div><div class="screen-dot" style="background:#34d399"></div></div>
-          <div class="screen-url">localhost:5000 — Settings</div>
+          <div class="screen-url">localhost:5000 · Settings</div>
         </div>
-        <img src="configurator_settings.png" alt="Configurator — Settings tab with build bar">
-        <div class="screen-label">Configurator — WiFi, location, compile and flash in one place</div>
+        <img src="configurator_settings.png" alt="Configurator settings tab with build bar">
+        <div class="screen-label">Configurator: WiFi, location, compile and flash in one place</div>
       </div>
       <div class="screen-wrap">
         <div class="screen-bar">
           <div class="screen-dots"><div class="screen-dot" style="background:#f87171"></div><div class="screen-dot" style="background:#fbbf24"></div><div class="screen-dot" style="background:#34d399"></div></div>
-          <div class="screen-url">192.168.x.x — Widget customization</div>
+          <div class="screen-url">192.168.x.x · Widgets</div>
         </div>
-        <img src="webui_widgets.png" alt="Device UI — widget customization and appearance">
-        <div class="screen-label">Device UI — drag and drop widget layout, live theme preview</div>
+        <img src="webui_widgets.png" alt="Device UI widget layout and appearance">
+        <div class="screen-label">Device UI: widget layout (drag and drop) and live theme preview</div>
       </div>
       <div class="screen-wrap">
         <div class="screen-bar">
           <div class="screen-dots"><div class="screen-dot" style="background:#f87171"></div><div class="screen-dot" style="background:#fbbf24"></div><div class="screen-dot" style="background:#34d399"></div></div>
-          <div class="screen-url">192.168.x.x — Settings</div>
+          <div class="screen-url">192.168.x.x · Appearance &amp; Settings</div>
         </div>
-        <img src="webui_appearance.png" alt="Device UI — settings panel">
-        <div class="screen-label">Device UI — all runtime settings, no reflash required</div>
+        <img src="webui_appearance.png" alt="Device UI appearance and settings">
+        <div class="screen-label">Device UI: appearance and all runtime settings, no reflash required</div>
       </div>
     </div>
   </div>
@@ -374,7 +374,7 @@ footer{background:var(--bg2);border-top:1px solid var(--border);padding:48px 32p
       <div class="feat-cat-head" style="margin-bottom:16px;"><span class="feat-cat-label">Hardware you need</span><span class="feat-cat-line"></span></div>
       <table class="hw-table">
         <tr><th>Part</th><th>Notes</th><th>Link</th></tr>
-        <tr><td><strong>ESP32-2432S028</strong> — "Cheap Yellow Display"</td><td>2.8" 320×240 resistive touchscreen, ~$10</td><td><a href="https://www.aliexpress.com/item/1005010525144441.html" target="_blank">AliExpress ↗</a></td></tr>
+        <tr><td><strong>ESP32-2432S028</strong> ("Cheap Yellow Display")</td><td>2.8" 320×240 resistive touchscreen, ~$10</td><td><a href="https://www.aliexpress.com/item/1005010525144441.html" target="_blank">AliExpress ↗</a></td></tr>
         <tr><td><strong>USB-C or Micro-USB cable</strong></td><td>For initial flash only</td><td>—</td></tr>
         <tr><td><strong>3D printed stand</strong> (optional)</td><td>Designed to fit the CYD snugly</td><td><a href="https://makerworld.com/en/models/2725262-deskbuddy-your-personal-dashboard" target="_blank">MakerWorld ↗</a></td></tr>
       </table>
@@ -385,7 +385,7 @@ footer{background:var(--bg2);border-top:1px solid var(--border);padding:48px 32p
         <div class="step-left"><div class="step-num">1</div><div class="step-line"></div></div>
         <div class="step-body">
           <div class="step-title">Clone the repo and install PlatformIO</div>
-          <div class="step-desc">PlatformIO handles all library dependencies automatically — no manual installs.</div>
+          <div class="step-desc">PlatformIO handles all library dependencies automatically. No manual installs.</div>
           <pre><span class="cm"># Clone</span>
 git clone https://github.com/RolfKoenders/Deskbuddy.git
 cd Deskbuddy
@@ -399,15 +399,15 @@ pip install platformio</pre>
         <div class="step-left"><div class="step-num">2</div><div class="step-line"></div></div>
         <div class="step-body">
           <div class="step-title">Create your secrets file</div>
-          <div class="step-desc">This file holds your WiFi credentials and location — it's gitignored and never committed. Use the <a href="#configure" style="color:var(--accent);">Configure section below</a> to generate and download it automatically.</div>
+          <div class="step-desc">This file holds your WiFi credentials and location. It's gitignored and never committed. Use the <a href="#configure" style="color:var(--accent);">Configure section below</a> to generate and download it automatically.</div>
           <pre><span class="cm"># Copy the example file</span>
 cp include/secrets.h.example include/secrets.h</pre>
           <div class="info-box">
             <h4>include/secrets.h</h4>
             <ul>
-              <li><code>WIFI_SSID</code> / <code>WIFI_PASS</code> — your network credentials</li>
-              <li><code>DEFAULT_LAT</code> / <code>DEFAULT_LNG</code> — decimal coordinates for weather (e.g. <code>52.3676f</code>, <code>4.9041f</code>)</li>
-              <li><code>DEFAULT_LOCATION</code> — city name shown on the device</li>
+              <li><code>WIFI_SSID</code> / <code>WIFI_PASS</code>: your network credentials</li>
+              <li><code>DEFAULT_LAT</code> / <code>DEFAULT_LNG</code>: decimal coordinates for weather (e.g. <code>52.3676f</code>, <code>4.9041f</code>)</li>
+              <li><code>DEFAULT_LOCATION</code>: city name shown on the device</li>
             </ul>
           </div>
         </div>
@@ -428,12 +428,12 @@ cp include/secrets.h.example include/secrets.h</pre>
         <div class="step-left"><div class="step-num">4</div><div class="step-line"></div></div>
         <div class="step-body">
           <div class="step-title">Find the IP and open Device UI</div>
-          <div class="step-desc">After boot the device shows its IP on the status page (tap the ⓘ icon). Open it in any browser on your network — all further configuration happens there, no USB needed.</div>
+          <div class="step-desc">After boot the device shows its IP on the status page (tap the ⓘ icon). Open it in any browser on your network. All further configuration happens there, no USB cable needed.</div>
           <div class="info-box">
             <h4>Flashing options</h4>
             <ul>
-              <li><strong>USB</strong> — only needed for the initial flash or after changing <code>secrets.h</code></li>
-              <li><strong>OTA</strong> — push firmware wirelessly from <code>python configurator.py</code> or <code>curl -X POST http://&lt;ip&gt;/update -F firmware=@firmware.bin</code></li>
+              <li><strong>USB</strong>: only needed for the initial flash or after changing <code>secrets.h</code></li>
+              <li><strong>OTA</strong>: push firmware wirelessly from <code>python configurator.py</code> or <code>curl -X POST http://&lt;ip&gt;/update -F firmware=@firmware.bin</code></li>
             </ul>
           </div>
         </div>
@@ -447,17 +447,17 @@ cp include/secrets.h.example include/secrets.h</pre>
   <div class="container">
     <div class="sec-label">No reflash required</div>
     <h2 class="sec-title">Everything configurable live</h2>
-    <p class="sec-sub">Open <code>http://&lt;device-ip&gt;</code> in any browser on your network. Changes apply instantly — the device doesn't reboot.</p>
+    <p class="sec-sub">Open <code>http://&lt;device-ip&gt;</code> in any browser on your network. Changes apply instantly and the device keeps running.</p>
 
     <div class="webui-grid">
       <div class="webui-list">
         <div class="webui-item"><div class="webui-item-icon">🧩</div><div><div class="webui-item-title">Widget layout</div><div class="webui-item-desc">Drag and drop which 4 widgets appear on the home screen. Options include weather, UV, wind, hydration, habits summary, HA sensors, and more.</div></div></div>
-        <div class="webui-item"><div class="webui-item-icon">🎨</div><div><div class="webui-item-title">Theme & appearance</div><div class="webui-item-desc">10 background palettes, 12 accent colors, 3 text styles. Live preview updates as you pick — see exactly what the screen will look like before saving.</div></div></div>
+        <div class="webui-item"><div class="webui-item-icon">🎨</div><div><div class="webui-item-title">Theme & appearance</div><div class="webui-item-desc">10 background palettes, 12 accent colors, 3 text styles. Live preview updates as you pick so you can see exactly what the screen will look like before saving.</div></div></div>
         <div class="webui-item"><div class="webui-item-icon">🏠</div><div><div class="webui-item-title">Home Assistant</div><div class="webui-item-desc">Set your HA URL, long-lived token, and up to 4 sensor + 4 control entity IDs. The device polls every 30 s over LAN.</div></div></div>
         <div class="webui-item"><div class="webui-item-icon">✅</div><div><div class="webui-item-title">Habits & hydration</div><div class="webui-item-desc">Name up to 6 daily habits and set your water intake goal. Tap to mark done on the device; streaks tracked across days.</div></div></div>
         <div class="webui-item"><div class="webui-item-icon">⏱</div><div><div class="webui-item-title">Focus timer presets</div><div class="webui-item-desc">6 customisable timer presets (25 min, 45 min, etc.) plus full Pomodoro mode with configurable work / break / long-break durations.</div></div></div>
         <div class="webui-item"><div class="webui-item-icon">🌙</div><div><div class="webui-item-title">Sleep & auto-dim</div><div class="webui-item-desc">Set idle timeout for dim mode and sleep mode separately. Touch anywhere to wake. Useful for keeping the display healthy overnight.</div></div></div>
-        <div class="webui-item"><div class="webui-item-icon">🌍</div><div><div class="webui-item-title">Location, timezone, units</div><div class="webui-item-desc">Change city name, coordinates, timezone (with DST), metric/imperial units, and date format — all without reflashing.</div></div></div>
+        <div class="webui-item"><div class="webui-item-icon">🌍</div><div><div class="webui-item-title">Location, timezone, units</div><div class="webui-item-desc">Change city name, coordinates, timezone (with DST), metric/imperial units, and date format. None of it needs a reflash.</div></div></div>
         <div class="webui-item"><div class="webui-item-icon">🕰</div><div><div class="webui-item-title">Context clock & reminders</div><div class="webui-item-desc">Second timezone on the clock card for remote teams. Eye break (20-20-20) and movement reminder overlays with configurable intervals.</div></div></div>
       </div>
       <div>
@@ -551,7 +551,7 @@ curl -X POST http://&lt;device-ip&gt;/update \
     <div class="info-box" style="margin-top:24px;">
       <h4>Home Assistant example</h4>
       <ul>
-        <li>Add a <code>rest_command</code> in HA config, then call it from automations — e.g. push "Washing done" when the washing machine finishes.</li>
+        <li>Add a <code>rest_command</code> in HA config, then call it from automations, for example to push "Washing done" when the washing machine finishes.</li>
         <li>Use the <code>/api/hydration/reset</code> endpoint with a morning HA automation to reset your water count at a custom time.</li>
         <li>Pair <code>/note?msg=</code> with a browser bookmark for instant one-click notes from any device on your network.</li>
       </ul>
@@ -564,7 +564,7 @@ curl -X POST http://&lt;device-ip&gt;/update \
   <div class="container">
     <div class="sec-label">Quick setup</div>
     <h2 class="sec-title">Generate your secrets.h</h2>
-    <p class="sec-sub">Fill in your details below — config is saved in your browser. Download the generated file and drop it into <code>include/secrets.h</code>, then run <code>pio run --target upload</code>.</p>
+    <p class="sec-sub">Fill in your details below. Config saves to your browser automatically. Download the generated file and drop it into <code>include/secrets.h</code>, then run <code>pio run --target upload</code>.</p>
 
     <div class="cfg-inner">
       <div class="cfg-form">
@@ -590,7 +590,7 @@ curl -X POST http://&lt;device-ip&gt;/update \
           <div class="cfg-step-num">1</div>
           <div>
             <div class="cfg-step-title">Fill in WiFi & location</div>
-            <div class="cfg-step-desc">Enter your network credentials and city coordinates. Your browser saves this automatically — it's never sent anywhere.</div>
+            <div class="cfg-step-desc">Enter your network credentials and city coordinates. Your browser saves this automatically. Nothing gets sent anywhere.</div>
           </div>
         </div>
         <div class="cfg-step">
@@ -611,7 +611,7 @@ curl -X POST http://&lt;device-ip&gt;/update \
           <div class="cfg-step-num">4</div>
           <div>
             <div class="cfg-step-title">All future changes via browser</div>
-            <div class="cfg-step-desc">Open the device IP in your browser. Theme, widgets, HA sensors, timers — everything else is configurable live. OTA keeps you up to date without USB.</div>
+            <div class="cfg-step-desc">Open the device IP in your browser. Theme, widgets, HA sensors, timers: all configurable live. OTA keeps you up to date without USB.</div>
           </div>
         </div>
       </div>
@@ -641,7 +641,7 @@ const MODULES = {
     { id:'ha_sensors', icon:'🌡', title:'HA Sensors & Controls', type:'page', effort:'medium', builtin:true,
       desc:'Dedicated HA tab. Up to 4 sensor entities (temp, humidity, anything) + 4 tap controls (switch/light/scene/script). Polls every 30 s over LAN.' },
     { id:'ha_webhooks', icon:'🔔', title:'HA Push Webhooks', type:'api', effort:'medium', builtin:false,
-      desc:'Register DeskBuddy as a webhook receiver. HA automations push events — washing machine done, doorbell, motion detected.' },
+      desc:'Register DeskBuddy as a webhook receiver. HA automations push events like a washing machine finishing, a doorbell ring, or motion detected.' },
     { id:'ha_now_playing', icon:'🎵', title:'Now Playing Widget', type:'widget', effort:'medium', builtin:false,
       desc:'Show current Spotify/music track + artist via HA media_player entity. Skip/pause with a tap.' },
   ],
@@ -649,7 +649,7 @@ const MODULES = {
     { id:'sticky_notes_api', icon:'📌', title:'Sticky Notes API', type:'api', effort:'easy', builtin:true,
       desc:'POST /api/note sends a note to the display instantly. Up to 3 notes shown. Also readable via GET. Works from curl, scripts, or browser bookmarks.' },
     { id:'get_note_api', icon:'🔗', title:'GET Note (bookmark)', type:'api', effort:'easy', builtin:true,
-      desc:'Set a sticky via GET /note?msg=text — save as a browser bookmark for one-click notes from any device on your network.' },
+      desc:'Set a sticky via GET /note?msg=text and save it as a browser bookmark for one-click notes from any device on your network.' },
   ],
   productivity: [
     { id:'habit_tracker', icon:'✅', title:'Habit Tracker', type:'page', effort:'medium', builtin:true,
@@ -673,7 +673,7 @@ const MODULES = {
   ],
   creative: [
     { id:'lunar_phase', icon:'🌙', title:'Lunar Phase Widget', type:'widget', effort:'easy', builtin:false,
-      desc:'Calculates current moon phase locally — no API needed. Pixel-art moon in the correct phase.' },
+      desc:'Calculates current moon phase locally with no API needed. Pixel-art moon in the correct phase.' },
     { id:'daily_quote', icon:'💬', title:'Daily Quote', type:'widget', effort:'easy', builtin:false,
       desc:'Rotating quote each morning from NVS. Stoic philosophy, productivity wisdom, your own list. Zero network.' },
     { id:'ghost_mode', icon:'🕯', title:'Ghost Mode', type:'widget', effort:'easy', builtin:false,
