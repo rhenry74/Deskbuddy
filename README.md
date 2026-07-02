@@ -120,7 +120,6 @@ Open the device's IP address in any browser to change settings live. No reflash 
 
 <div align="center">
 <img src="docs/webui_widgets.png" width="700" alt="Device UI: widget customization and appearance">
-<img src="docs/webui_appearance.png" width="700" alt="Device UI: appearance and settings">
 </div>
 
 ---
