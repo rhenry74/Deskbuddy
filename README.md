@@ -109,6 +109,8 @@ pio run --target upload
 
 For WiFi settings you can change without reflashing, put [`deskbuddy.ini` on the SD card](SETUP_GUIDE.md#wifi-from-the-sd-card).
 
+The [`sd/` folder](sd/) has prebuilt app firmware for all nine PlatformIO configurations and a [`music/` folder](sd/music/) with a WAV tone, a matching MP3, and a Radio Paradise station file. Copy the firmware and music you want to a FAT32 microSD card. To configure Wi-Fi, copy [`deskbuddy.ini.example`](sd/deskbuddy.ini.example) to the card root as `deskbuddy.ini` and enter your network details on the card. Use **Info → SD Flash** to select a firmware image on a CYD already running this fork.
+
 Or use the **Python configurator** (`python configurator.py`) for a browser-based build, flash, and OTA tool. After the initial USB flash, future updates can be pushed wirelessly.
 
 <div align="center">
