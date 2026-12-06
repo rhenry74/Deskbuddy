@@ -8,16 +8,42 @@
 // - Weather sun event field automatically shows Sunrise or Sunset, whichever is next
 // - Uptime added to Status page
 
+#include "DeskBuddyFeatures.hpp"
+
 #include <WiFi.h>
-#include <HTTPClient.h>
-#include <WiFiClientSecure.h>
+#ifdef DESKBUDDY_WIFI_TASK_CORE
+#include <esp_wifi.h>
+#endif
 #include <Update.h>
+#if DESKBUDDY_WEATHER_FEEDS || DESKBUDDY_HOME_ASSISTANT
+#include <HTTPClient.h>
+#endif
+#if DESKBUDDY_WEATHER_FEEDS
+#include <WiFiClientSecure.h>
+#include <esp_heap_caps.h>
+#include <mbedtls/ssl.h>
+#endif
+#if DESKBUDDY_BLUETOOTH
+#include "BluetoothAudio.hpp"
+#endif
+#if DESKBUDDY_SD_WAV
+#include "CydMusic.hpp"
+#endif
+#include "CydSdFirmware.hpp"
+#include "CydSdWeb.hpp"
+#include "CydSpi.hpp"
 #include "LGFX_config.hpp"
+#if DESKBUDDY_NWS_ALERTS
+#include "NwsAlerts.hpp"
+#endif
 #include "secrets.h"
 #include <time.h>
+#if DESKBUDDY_FORECAST || DESKBUDDY_SUN_TIMES || DESKBUDDY_HOME_ASSISTANT
 #include <ArduinoJson.h>
+#endif
 #include <WebServer.h>
 #include <Preferences.h>
+#include <SD.h>
 #include <SPI.h>
 #include <XPT2046_Touchscreen.h>
 #include <math.h>
@@ -27,17 +53,11 @@
 // =========================================================
 LGFX tft;
 
-const int ROT = 0;  // offset_rotation=2 in LGFX_config handles the physical flip
 const bool INV = false;
 
 #define TOUCH_CS  33
 #define TOUCH_IRQ 36
 
-static const int T_SCK  = 25;
-static const int T_MISO = 39;
-static const int T_MOSI = 32;
-
-SPIClass touchSPI(VSPI);
 XPT2046_Touchscreen ts(TOUCH_CS);
 
 static const int TOUCH_X_MIN = 562;
@@ -54,12 +74,44 @@ static const bool TOUCH_FLIP_Y  = false;
 // =========================================================
 WebServer server(80);
 Preferences prefs;
+static String sdWifiSsid;
+static String sdWifiPassword;
+#if DESKBUDDY_BLUETOOTH
+static String bluetoothSpeakerName;
+#endif
 
-// =========================================================
-// SPRITES
-// =========================================================
-LGFX_Sprite sprClock(&tft);
-LGFX_Sprite sprSmall(&tft);
+class SettingsPageResponse {
+ public:
+  SettingsPageResponse() {
+    buffer.reserve(chunkSize);
+    server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    server.send(200, "text/html; charset=utf-8", "");
+  }
+
+  void operator+=(const String &text) { append(text.c_str(), text.length()); }
+  void operator+=(const char *text) { append(text, strlen(text)); }
+
+  void finish() {
+    flush();
+    server.sendContent("", 0);
+  }
+
+ private:
+  static constexpr size_t chunkSize = 2048;
+  String buffer;
+
+  void append(const char *text, size_t length) {
+    if (buffer.length() + length > chunkSize) flush();
+    if (length >= chunkSize) server.sendContent(text, length);
+    else buffer.concat(text, length);
+  }
+
+  void flush() {
+    if (buffer.isEmpty()) return;
+    server.sendContent(buffer);
+    buffer.remove(0);
+  }
+};
 
 // =========================================================
 // LOCATION
@@ -123,34 +175,61 @@ const uint32_t NTP_MIN_EPOCH = 1700000000UL;
 // =========================================================
 // NOTES
 // =========================================================
+#if DESKBUDDY_NOTES
 String notesText = "No notes yet.";
 bool notesDirty = true;
+#endif
 String buddyNickname = "";
 
 enum HomeWidgetType {
   HOME_WIDGET_WEEK = 0,
   HOME_WIDGET_TIMER,
+#if DESKBUDDY_FORECAST
   HOME_WIDGET_RAIN,
   HOME_WIDGET_OUTDOOR,
-  HOME_WIDGET_KP,
   HOME_WIDGET_UV,
   HOME_WIDGET_WIND,
+#endif
+#if DESKBUDDY_KP_INDEX
+  HOME_WIDGET_KP,
+#endif
+#if DESKBUDDY_SUN_TIMES
   HOME_WIDGET_SUN,
+#endif
   HOME_WIDGET_HYDRATION,
+#if DESKBUDDY_HABITS
   HOME_WIDGET_HABITS,
+#endif
+
+#if DESKBUDDY_HOME_ASSISTANT
   HOME_WIDGET_HA1,
   HOME_WIDGET_HA2,
   HOME_WIDGET_HA3,
   HOME_WIDGET_HA4,
-  HOME_WIDGET_COUNTDOWN
+#endif
+
+  HOME_WIDGET_COUNTDOWN,
+#if DESKBUDDY_NOTES
+  HOME_WIDGET_QUICK_NOTE,
+#endif
 };
 
-const int HOME_SLOT_COUNT = 4;
+constexpr HomeWidgetType defaultHomeWidgets[] = {
+  HOME_WIDGET_WEEK, HOME_WIDGET_TIMER,
+#if DESKBUDDY_FORECAST
+  HOME_WIDGET_RAIN, HOME_WIDGET_OUTDOOR
+#else
+  HOME_WIDGET_COUNTDOWN,
+#if DESKBUDDY_NOTES
+  HOME_WIDGET_QUICK_NOTE,
+#else
+  HOME_WIDGET_HYDRATION,
+#endif
+#endif
+};
+constexpr int HOME_SLOT_COUNT = sizeof(defaultHomeWidgets) / sizeof(defaultHomeWidgets[0]);
 HomeWidgetType homeWidgetSlots[HOME_SLOT_COUNT] = {
-  HOME_WIDGET_WEEK,
-  HOME_WIDGET_TIMER,
-  HOME_WIDGET_RAIN,
-  HOME_WIDGET_OUTDOOR
+  defaultHomeWidgets[0], defaultHomeWidgets[1], defaultHomeWidgets[2], defaultHomeWidgets[3]
 };
 
 String cacheHomeSlots[HOME_SLOT_COUNT];
@@ -160,17 +239,52 @@ String cacheHomeSlots[HOME_SLOT_COUNT];
 // =========================================================
 enum Page {
   PAGE_HOME = 0,
+#if DESKBUDDY_WEATHER_METRICS
   PAGE_WEATHER = 1,
+#endif
+#if DESKBUDDY_NOTES
   PAGE_NOTES = 2,
+#endif
   PAGE_STATUS = 3,
+#if DESKBUDDY_HABITS
   PAGE_HABITS = 4,
-  PAGE_HA = 5
+#endif
+#if DESKBUDDY_HOME_ASSISTANT
+  PAGE_HA = 5,
+#endif
+#if DESKBUDDY_SD_WAV
+  PAGE_AUDIO = 6,
+#endif
+  PAGE_SD_FIRMWARE = 7,
+#if DESKBUDDY_NWS_ALERTS
+  PAGE_WEATHER_ALERTS = 8,
+#endif
 };
 
-// Nav order and labels (5 primary tabs — Status accessible via web UI)
-const int NAV_COUNT = 5;
-const Page NAV_PAGES[NAV_COUNT] = {PAGE_HOME, PAGE_HABITS, PAGE_HA, PAGE_WEATHER, PAGE_NOTES};
-const char* NAV_NAMES[NAV_COUNT] = {"Home", "Habits", "HA", "Wthr", "Notes"};
+constexpr struct {
+  Page page;
+  const char *label;
+} navTabs[] = {
+  {PAGE_HOME, "Home"},
+#if DESKBUDDY_HABITS
+  {PAGE_HABITS, "Habits"},
+#endif
+#if DESKBUDDY_HOME_ASSISTANT
+  {PAGE_HA, "HA"},
+#endif
+#if DESKBUDDY_WEATHER_METRICS
+  {PAGE_WEATHER, "Wthr"},
+#elif DESKBUDDY_NWS_ALERTS
+  {PAGE_WEATHER_ALERTS, "Alerts"},
+#endif
+#if DESKBUDDY_NOTES
+  {PAGE_NOTES, "Notes"},
+#endif
+#if DESKBUDDY_SD_WAV
+  {PAGE_AUDIO, "Audio"},
+#endif
+};
+constexpr int NAV_COUNT = sizeof(navTabs) / sizeof(navTabs[0]);
 
 Page currentPage = PAGE_HOME;
 Page lastDrawnPage = (Page)-1;
@@ -186,8 +300,8 @@ bool dataDirty = true;
 
 // cache
 String cacheClock = "";
+String cacheClockDetails = "";
 String cacheTemp = "";
-String cacheRain = "";
 String cacheFocusTimer = "";
 String cacheTimerMenu = "";
 String cacheTimerDone = "";
@@ -198,36 +312,43 @@ String lastWifiText = "";
 String lastSignalText = "";
 String lastIpText = "";
 String lastUptimeText = "";
-String lastTempText = "";
-String lastRainText = "";
-String lastUvText = "";
-String lastUvLevelText = "";
-String lastKpText = "";
-String lastKpLevelText = "";
-String lastWindText = "";
-String lastWindDirText = "";
-String lastNextSunLabel = "";
-String lastNextSunTime = "";
+#if DESKBUDDY_NOTES
 String lastNotesText = "";
+#endif
 String lastNetworkToggleText = "";
 
 const char* homeWidgetKey(HomeWidgetType type) {
   switch (type) {
     case HOME_WIDGET_WEEK:       return "week";
     case HOME_WIDGET_TIMER:      return "timer";
+#if DESKBUDDY_FORECAST
     case HOME_WIDGET_RAIN:       return "rain";
     case HOME_WIDGET_OUTDOOR:    return "outdoor";
-    case HOME_WIDGET_KP:         return "kp";
     case HOME_WIDGET_UV:         return "uv";
     case HOME_WIDGET_WIND:       return "wind";
+#endif
+#if DESKBUDDY_KP_INDEX
+    case HOME_WIDGET_KP:         return "kp";
+#endif
+#if DESKBUDDY_SUN_TIMES
     case HOME_WIDGET_SUN:        return "sun";
+#endif
     case HOME_WIDGET_HYDRATION:  return "hydration";
+#if DESKBUDDY_HABITS
     case HOME_WIDGET_HABITS:     return "habits";
+#endif
+
+#if DESKBUDDY_HOME_ASSISTANT
     case HOME_WIDGET_HA1:        return "ha1";
     case HOME_WIDGET_HA2:        return "ha2";
     case HOME_WIDGET_HA3:        return "ha3";
     case HOME_WIDGET_HA4:        return "ha4";
+#endif
+
     case HOME_WIDGET_COUNTDOWN:  return "countdown";
+#if DESKBUDDY_NOTES
+    case HOME_WIDGET_QUICK_NOTE: return "quicknote";
+#endif
     default:                     return "week";
   }
 }
@@ -236,40 +357,70 @@ const char* homeWidgetLabel(HomeWidgetType type) {
   switch (type) {
     case HOME_WIDGET_WEEK:       return "Week";
     case HOME_WIDGET_TIMER:      return "Timer";
+#if DESKBUDDY_FORECAST
     case HOME_WIDGET_RAIN:       return "Rain";
     case HOME_WIDGET_OUTDOOR:    return "Outdoor";
-    case HOME_WIDGET_KP:         return "KP index";
     case HOME_WIDGET_UV:         return "UV index";
     case HOME_WIDGET_WIND:       return "Wind";
+#endif
+#if DESKBUDDY_KP_INDEX
+    case HOME_WIDGET_KP:         return "KP index";
+#endif
+#if DESKBUDDY_SUN_TIMES
     case HOME_WIDGET_SUN:        return "Sun event";
+#endif
     case HOME_WIDGET_HYDRATION:  return "Hydration";
+#if DESKBUDDY_HABITS
     case HOME_WIDGET_HABITS:     return "Habits";
+#endif
+
+#if DESKBUDDY_HOME_ASSISTANT
     case HOME_WIDGET_HA1:        return "HA Sensor 1";
     case HOME_WIDGET_HA2:        return "HA Sensor 2";
     case HOME_WIDGET_HA3:        return "HA Sensor 3";
     case HOME_WIDGET_HA4:        return "HA Sensor 4";
+#endif
+
     case HOME_WIDGET_COUNTDOWN:  return "Countdown";
+#if DESKBUDDY_NOTES
+    case HOME_WIDGET_QUICK_NOTE: return "Quick Note";
+#endif
     default:                     return "Week";
   }
 }
 
-HomeWidgetType homeWidgetFromKey(const String& key) {
+HomeWidgetType homeWidgetFromKey(const String& key, HomeWidgetType fallback) {
   if (key == "week")       return HOME_WIDGET_WEEK;
   if (key == "timer")      return HOME_WIDGET_TIMER;
+#if DESKBUDDY_FORECAST
   if (key == "rain")       return HOME_WIDGET_RAIN;
   if (key == "outdoor")    return HOME_WIDGET_OUTDOOR;
-  if (key == "kp")         return HOME_WIDGET_KP;
   if (key == "uv")         return HOME_WIDGET_UV;
   if (key == "wind")       return HOME_WIDGET_WIND;
+#endif
+#if DESKBUDDY_KP_INDEX
+  if (key == "kp")         return HOME_WIDGET_KP;
+#endif
+#if DESKBUDDY_SUN_TIMES
   if (key == "sun")        return HOME_WIDGET_SUN;
+#endif
   if (key == "hydration")  return HOME_WIDGET_HYDRATION;
+#if DESKBUDDY_HABITS
   if (key == "habits")     return HOME_WIDGET_HABITS;
+#endif
+
+#if DESKBUDDY_HOME_ASSISTANT
   if (key == "ha1")        return HOME_WIDGET_HA1;
   if (key == "ha2")        return HOME_WIDGET_HA2;
   if (key == "ha3")        return HOME_WIDGET_HA3;
   if (key == "ha4")        return HOME_WIDGET_HA4;
+#endif
+
   if (key == "countdown")  return HOME_WIDGET_COUNTDOWN;
-  return HOME_WIDGET_WEEK;
+#if DESKBUDDY_NOTES
+  if (key == "quicknote")  return HOME_WIDGET_QUICK_NOTE;
+#endif
+  return fallback;
 }
 
 const char* homeSlotLabel(int slot) {
@@ -365,7 +516,7 @@ void applyDeviceTimezoneByKey(const String& key) {
   tzset();
 }
 
-void appendTimezoneOptions(String& page, const String& selectedKey) {
+void appendTimezoneOptions(SettingsPageResponse& page, const String& selectedKey) {
   struct TimezoneGroup {
     const char* label;
     const char* keys[8];
@@ -409,30 +560,6 @@ void getHomeSlotRect(int slot, int& x, int& y, int& w, int& h) {
   h = HOME_WIDGET_H;
 }
 
-void appendHomeWidgetOptions(String& page, const String& selectedKey) {
-  const HomeWidgetType types[] = {
-    HOME_WIDGET_WEEK,
-    HOME_WIDGET_TIMER,
-    HOME_WIDGET_RAIN,
-    HOME_WIDGET_OUTDOOR,
-    HOME_WIDGET_KP,
-    HOME_WIDGET_UV,
-    HOME_WIDGET_WIND,
-    HOME_WIDGET_SUN
-  };
-
-  for (HomeWidgetType type : types) {
-    const char* key = homeWidgetKey(type);
-    page += "<option value='";
-    page += key;
-    page += "'";
-    if (selectedKey == key) page += " selected";
-    page += ">";
-    page += homeWidgetLabel(type);
-    page += "</option>";
-  }
-}
-
 void clearHomeSlotCaches() {
   for (int i = 0; i < HOME_SLOT_COUNT; i++) {
     cacheHomeSlots[i] = "";
@@ -464,31 +591,48 @@ bool wifiConnectInProgress = false;
 unsigned long wifiConnectStartedMs = 0;
 const unsigned long WIFI_CONNECT_TIMEOUT_MS = 15000UL;
 
+#if DESKBUDDY_FORECAST
 // Weather
 static float tempC = NAN;
 static float tempMinC = NAN;
 static float tempMaxC = NAN;
-static float precipMm = NAN;
+struct RainForecast {
+  time_t endsAt = 0;
+  float amountMm = NAN;
+  int chance = -1;
+};
+constexpr size_t RAIN_FORECAST_HOURS = 3;
+static RainForecast rainForecasts[RAIN_FORECAST_HOURS];
+static time_t rainApiTime = 0;
+static unsigned long rainFetchMs = 0;
 static float windSpeedMs = NAN;
 static float windDirectionDeg = NAN;
 static float uvIndex = NAN;
 static time_t lastWeatherFetch = 0;
 static const uint32_t WEATHER_INTERVAL_SEC = 10 * 60;
+#endif
 
+#if DESKBUDDY_KP_INDEX
 // KP-index
 static float kpIndex = NAN;
 static time_t lastKpFetch = 0;
 static const uint32_t KP_INTERVAL_SEC = 10 * 60;
+#endif
 
+#if DESKBUDDY_SUN_TIMES
 // Sunrise / Sunset
 static int sunriseMin = -1;
 static int sunsetMin  = -1;
 static int lastSunYmd = -1;
+#endif
+#if DESKBUDDY_WEATHER_METRICS
 static time_t lastSyncTime = 0;
+#endif
 
 // =========================================================
 // HABIT TRACKER
 // =========================================================
+#if DESKBUDDY_HABITS
 const int HABIT_COUNT = 6;
 String habitName[HABIT_COUNT]   = {"Habit 1","Habit 2","Habit 3","Habit 4","Habit 5","Habit 6"};
 bool   habitDone[HABIT_COUNT]   = {};
@@ -508,6 +652,7 @@ static int habitsDoneCount() {
   for (int i = 0; i < HABIT_COUNT; i++) if (habitsEnabled[i] && habitDone[i]) c++;
   return c;
 }
+#endif
 
 // =========================================================
 // HYDRATION TRACKER
@@ -526,13 +671,16 @@ String countdownDate  = "";  // "YYYYMMDD"
 // =========================================================
 // STICKY NOTES API
 // =========================================================
+#if DESKBUDDY_NOTES
 const int STICKY_COUNT = 3;
 String stickyNote[STICKY_COUNT] = {"","",""};
 bool   stickyDirty = false;
+#endif
 
 // =========================================================
 // HOME ASSISTANT
 // =========================================================
+#if DESKBUDDY_HOME_ASSISTANT
 String haUrl   = "";
 String haToken = "";
 
@@ -552,6 +700,7 @@ int    haPageTab    = 0;  // 0=sensors 1=controls
 time_t lastHaFetch  = 0;
 const uint32_t HA_INTERVAL_SEC = 30;
 String cacheHaPage  = "";
+#endif
 
 // =========================================================
 // CONTEXT CLOCK
@@ -566,26 +715,54 @@ bool eyeBreakEnabled    = false;
 int  eyeBreakIntervalMin = 20;
 bool moveEnabled        = false;
 int  moveIntervalMin    = 45;
+constexpr char defaultEyeBreakText[] = "Look 6m away";
+constexpr char defaultMoveText[] = "Time to stretch";
+constexpr size_t reminderTextMax = 96;
+String eyeBreakText = defaultEyeBreakText;
+String moveText = defaultMoveText;
+bool eyeBreakAutoClose = true;
+bool moveAutoClose = false;
 
 unsigned long lastEyeBreakMs  = 0;
 bool          eyeBreakActive  = false;
-unsigned long eyeBreakStartMs = 0;
-const unsigned long EYE_BREAK_DURATION_MS = 20000UL;
-
 unsigned long lastMoveMs  = 0;
 bool          moveActive  = false;
+unsigned long reminderStartMs = 0;
+constexpr unsigned long REMINDER_AUTO_CLOSE_MS = 20000UL;
+constexpr int REMINDER_REDRAW = -2;
+int displayedReminderSeconds = REMINDER_REDRAW;
 
-String cacheEyeBreak = "";
-String cacheMove     = "";
+static String sanitizeReminderText(String value, const char *fallback) {
+  value.trim();
+  if (value.length() > reminderTextMax) {
+    size_t length = reminderTextMax;
+    while (length > 0 && (static_cast<uint8_t>(value[length]) & 0xc0) == 0x80) --length;
+    value.remove(length);
+    value.trim();
+  }
+  return value.isEmpty() ? String(fallback) : value;
+}
 
 // =========================================================
 // SLEEP / BACKLIGHT
 // =========================================================
-const int BACKLIGHT_PIN = 21;
+constexpr int LIGHT_SENSOR_PIN = 34;
+constexpr int LIGHT_SENSOR_MAX = 4095;
+constexpr int LIGHT_HYSTERESIS = 40;
+constexpr unsigned long LIGHT_SAMPLE_MS = 250;
+constexpr unsigned LIGHT_CONFIRM_SAMPLES = 3;
 
 bool sleepDimmed = false;
 bool sleepOff = false;
 bool manualDimMode = false;
+bool screenRotated = false;
+bool ambientDimmingEnabled = false;
+int ambientDarkThreshold = 1800;
+int ambientLightReading = -1;
+bool ambientDark = false;
+bool ambientBrightOverride = false;
+unsigned lightCrossings = 0;
+unsigned long lastLightSampleMs = 0;
 
 unsigned long lastInteractionMs = 0;
 
@@ -600,10 +777,14 @@ const int FLASH_BL_HIGH = 255;
 
 void wakeDisplay(bool clearManualMode = true);
 void setBacklight(int value);
+static void applyDisplayBacklight();
 void setWifiEnabled(bool enabled);
 int sanitizeTimerMinutes(int value);
 void drawHydrationWidget(int x, int y, int w, int h, String& cache, bool force);
+#if DESKBUDDY_HABITS
 void drawHabitsWidget(int x, int y, int w, int h, String& cache, bool force);
+#endif
+
 void drawCountdownWidget(int x, int y, int w, int h, String& cache, bool force);
 void handleApiNote();
 void handleApiNoteClear();
@@ -612,6 +793,7 @@ void handleApiHydrationReset();
 // =========================================================
 // HELPERS
 // =========================================================
+#if DESKBUDDY_SUN_TIMES
 static int ymdFromLocal(time_t t) {
   struct tm tmLocal;
   localtime_r(&t, &tmLocal);
@@ -630,6 +812,7 @@ static int minutesNowLocal() {
   localtime_r(&now, &tmNow);
   return tmNow.tm_hour * 60 + tmNow.tm_min;
 }
+#endif
 
 static String wifiStatusText() {
   if (!wifiEnabled) return "Disabled";
@@ -665,6 +848,7 @@ static String formatDateParts(const struct tm& tmValue) {
   return String(buf);
 }
 
+#if DESKBUDDY_SUN_TIMES
 static String formatMinuteOfDay(int minOfDay) {
   if (minOfDay < 0) return "--:--";
   if (useUsRegionFormat()) {
@@ -680,7 +864,9 @@ static String formatMinuteOfDay(int minOfDay) {
   snprintf(buf, sizeof(buf), "%02d:%02d", minOfDay / 60, minOfDay % 60);
   return String(buf);
 }
+#endif
 
+#if DESKBUDDY_FORECAST
 static String tempText() {
   if (isnan(tempC)) return unitKey == "imperial" ? "--.-F" : "--.-C";
 
@@ -707,15 +893,27 @@ static String tempRangeText() {
   return "H:" + formatDisplayTemp(tempMaxC) + "  L:" + formatDisplayTemp(tempMinC);
 }
 
-static String rainText() {
-  if (isnan(precipMm)) return unitKey == "imperial" ? "--.--in" : "--.-mm";
+static const RainForecast *currentRainForecast() {
+  time_t now = time(nullptr);
+  if (now < NTP_MIN_EPOCH && rainApiTime >= NTP_MIN_EPOCH) {
+    now = rainApiTime + (millis() - rainFetchMs) / 1000;
+  }
+  for (const RainForecast &forecast : rainForecasts) {
+    // Open-Meteo labels precipitation with the end of its accumulation hour.
+    if (forecast.endsAt > now && forecast.endsAt - now <= 3600) return &forecast;
+  }
+  return nullptr;
+}
+
+static String rainText(float amountMm) {
+  if (isnan(amountMm)) return unitKey == "imperial" ? "--.--in" : "--.-mm";
 
   if (unitKey == "imperial") {
-    float inches = precipMm / 25.4f;
+    float inches = amountMm / 25.4f;
     return String(inches, 2) + "in";
   }
 
-  return String(precipMm, 1) + "mm";
+  return String(amountMm, 1) + "mm";
 }
 
 static String windText() {
@@ -736,7 +934,9 @@ static String windDirectionText() {
   int idx = (int)roundf(windDirectionDeg / 45.0f) % 8;
   return String(dirs[idx]) + " " + String((int)roundf(windDirectionDeg)) + "deg";
 }
+#endif
 
+#if DESKBUDDY_KP_INDEX
 static String kpText() {
   return isnan(kpIndex) ? "Kp --" : "Kp " + String(kpIndex, 1);
 }
@@ -748,7 +948,9 @@ static String kpLevelText() {
   if (kpIndex < 7.0f) return "High";
   return "Extreme";
 }
+#endif
 
+#if DESKBUDDY_FORECAST
 static String uvText() {
   return isnan(uvIndex) ? "UV --" : "UV " + String(uvIndex, 1);
 }
@@ -761,6 +963,7 @@ static String uvLevelText() {
   if (uvIndex < 11.0f) return "Very High";
   return "Extreme";
 }
+#endif
 
 static uint16_t statusColor() {
   if (textColorKey != "standard") return COL_TEXT;
@@ -781,6 +984,7 @@ static String uptimeText() {
   return String(minutes) + "m";
 }
 
+#if DESKBUDDY_SUN_TIMES
 static String nextSunLabel() {
   int nowMin = minutesNowLocal();
   if (sunriseMin < 0 || sunsetMin < 0) return "Sun";
@@ -796,6 +1000,7 @@ static String nextSunTimeText() {
   if (nowMin < sunsetMin) return formatMinuteOfDay(sunsetMin);
   return formatMinuteOfDay(sunriseMin);
 }
+#endif
 
 static String htmlEscape(const String& s) {
   String out;
@@ -872,6 +1077,7 @@ static String formatElapsedText(unsigned long totalSec) {
   return String(minutes) + " minutes elapsed";
 }
 
+#if DESKBUDDY_WEATHER_METRICS
 static String lastSyncText() {
   if (lastSyncTime <= 0) return "Sync --:--";
 
@@ -879,6 +1085,7 @@ static String lastSyncText() {
   localtime_r(&lastSyncTime, &tmSync);
   return "Sync " + formatClockParts(tmSync, false);
 }
+#endif
 
 static String weekNumberText() {
   time_t now = time(nullptr);
@@ -945,7 +1152,7 @@ void dismissTimerDoneDialog() {
   cacheTimerDone = "";
   cacheTimerDoneCountdown = "";
   cacheTimerDoneFlash = "";
-  if (!sleepDimmed && !sleepOff) setBacklight(BL_FULL);
+  applyDisplayBacklight();
   pageDirty = true;
 }
 
@@ -962,6 +1169,9 @@ void updateFocusTimerState() {
 
   unsigned long now = millis();
   if ((long)(focusEndMs - now) <= 0) {
+#if DESKBUDDY_BLUETOOTH
+    playBluetoothChime();
+#endif
     focusRemainingSec = 0;
     focusTimerRunning = false;
     focusMenuOpen = false;
@@ -1012,12 +1222,54 @@ void setBacklight(int value) {
   tft.setBrightness(value);
 }
 
+static bool isAmbientDimmed() {
+  return ambientDimmingEnabled && ambientDark && !ambientBrightOverride;
+}
+
+static bool isBacklightDimmed() {
+  return sleepDimmed || (isAmbientDimmed() && !timerDoneDialogOpen && !eyeBreakActive && !moveActive);
+}
+
+static void applyDisplayBacklight() {
+  setBacklight(sleepOff ? BL_OFF : isBacklightDimmed() ? BL_DIM : BL_FULL);
+}
+
+static void applyDisplayRotation() {
+  // The panel's built-in offset remains in effect in both orientations.
+  tft.setRotation(screenRotated ? 2 : 0);
+  tft.clearClipRect();
+  pageDirty = true;
+}
+
+static void updateAmbientLight() {
+  const unsigned long now = millis();
+  if (ambientLightReading >= 0 && now - lastLightSampleMs < LIGHT_SAMPLE_MS) return;
+  lastLightSampleMs = now;
+  const int sample = analogRead(LIGHT_SENSOR_PIN);
+  ambientLightReading = ambientLightReading < 0 ? sample : (ambientLightReading + sample + 1) / 2;
+  if (!ambientDimmingEnabled) return;
+
+  // The CYD divider reads higher if less light reaches the photoresistor.
+  const int brightThreshold = std::max(0, ambientDarkThreshold - LIGHT_HYSTERESIS);
+  const bool dark = ambientDark ? ambientLightReading > brightThreshold : ambientLightReading >= ambientDarkThreshold;
+  if (dark == ambientDark) {
+    lightCrossings = 0;
+    return;
+  }
+  if (++lightCrossings < LIGHT_CONFIRM_SAMPLES) return;
+  lightCrossings = 0;
+  ambientDark = dark;
+  ambientBrightOverride = false;
+  if (!timerDoneDialogOpen) applyDisplayBacklight();
+  pageDirty = true;
+}
+
 void wakeDisplay(bool clearManualMode) {
   sleepDimmed = false;
   sleepOff = false;
   if (clearManualMode) manualDimMode = false;
   lastInteractionMs = millis();
-  setBacklight(BL_FULL);
+  applyDisplayBacklight();
   pageDirty = true;
 }
 
@@ -1036,7 +1288,8 @@ void enterSleepOff() {
 }
 
 void toggleSleepMode() {
-  if (manualDimMode) {
+  if (manualDimMode || isAmbientDimmed()) {
+    ambientBrightOverride = ambientDark;
     wakeDisplay();
     return;
   }
@@ -1149,12 +1402,17 @@ void loadStoredSettings() {
   String bg     = prefs.getString("bg", "slate");
   String txt    = prefs.getString("text", "standard");
 
+#if DESKBUDDY_NOTES
   notesText        = prefs.getString("notes", "No notes yet.");
+#endif
   buddyNickname    = prefs.getString("nickname", "");
   locationName     = prefs.getString("locname", DEFAULT_LOCATION);
   LAT              = prefs.getFloat("lat", DEFAULT_LAT);
   LNG              = prefs.getFloat("lng", DEFAULT_LNG);
   sleepIntervalMin = prefs.getInt("sleepMin", 10);
+  screenRotated = prefs.getBool("screenRotated", false);
+  ambientDimmingEnabled = prefs.getBool("ambientDim", false);
+  ambientDarkThreshold = constrain(prefs.getInt("ambientLimit", 1800), 1, LIGHT_SENSOR_MAX);
   unitKey          = prefs.getString("units", "metric");
   regionFormatKey  = prefs.getString("region", "europe");
   timezoneKey      = sanitizeTimezoneKey(prefs.getString("tz", "europe_central"));
@@ -1163,7 +1421,7 @@ void loadStoredSettings() {
 
   for (int i = 0; i < HOME_SLOT_COUNT; i++) {
     String key = String("homeSlot") + String(i);
-    homeWidgetSlots[i] = homeWidgetFromKey(prefs.getString(key.c_str(), homeWidgetKey(homeWidgetSlots[i])));
+    homeWidgetSlots[i] = homeWidgetFromKey(prefs.getString(key.c_str()), defaultHomeWidgets[i]);
   }
 
   for (int i = 0; i < 6; i++) {
@@ -1178,6 +1436,7 @@ void loadStoredSettings() {
   applyTextColorByKey(txt);
   applyDeviceTimezoneByKey(timezoneKey);
 
+#if DESKBUDDY_HABITS
   // Habits
   for (int i = 0; i < HABIT_COUNT; i++) {
     String k = "hab" + String(i);
@@ -1188,6 +1447,7 @@ void loadStoredSettings() {
   }
   habitLastDate      = prefs.getString("habDate", "");
   ambientColorEnabled = prefs.getBool("ambColor", false);
+#endif
 
   // Context clock
   tz2Key   = prefs.getString("tz2", "");
@@ -1199,6 +1459,10 @@ void loadStoredSettings() {
   eyeBreakIntervalMin = constrain(prefs.getInt("eyeBreakMin", 20), 5, 120);
   moveEnabled         = prefs.getBool("moveRemind", false);
   moveIntervalMin     = constrain(prefs.getInt("moveMin", 45), 5, 120);
+  eyeBreakText        = sanitizeReminderText(prefs.getString("eyeBreakText", defaultEyeBreakText), defaultEyeBreakText);
+  moveText            = sanitizeReminderText(prefs.getString("moveText", defaultMoveText), defaultMoveText);
+  eyeBreakAutoClose   = prefs.getBool("eyeBreakClose", true);
+  moveAutoClose       = prefs.getBool("moveClose", false);
   lastEyeBreakMs      = millis();
   lastMoveMs          = millis();
 
@@ -1217,11 +1481,14 @@ void loadStoredSettings() {
   pomBreakMin      = constrain(prefs.getInt("pomBreak", 5), 1, 30);
   pomLongBreakMin  = constrain(prefs.getInt("pomLong", 15), 5, 60);
 
+#if DESKBUDDY_NOTES
   // Sticky notes
   for (int i = 0; i < STICKY_COUNT; i++) {
     stickyNote[i] = prefs.getString(("sticky" + String(i)).c_str(), "");
   }
+#endif
 
+#if DESKBUDDY_HOME_ASSISTANT
   // Home Assistant
   haUrl   = prefs.getString("haUrl", "");
   haToken = prefs.getString("haToken", "");
@@ -1235,19 +1502,31 @@ void loadStoredSettings() {
     haCtrlLabel[i]  = prefs.getString(("haCl" + String(i)).c_str(), "Control " + String(i+1));
     haCtrlType[i]   = prefs.getString(("haCt" + String(i)).c_str(), "switch");
   }
+#endif
+
 }
 
 void resetDataCaches() {
+#if DESKBUDDY_NWS_ALERTS
+  resetNwsAlerts();
+#endif
+#if DESKBUDDY_FORECAST
   tempC = NAN;
-  precipMm = NAN;
+  for (RainForecast &forecast : rainForecasts) forecast = RainForecast{};
+  rainApiTime = 0;
   windSpeedMs = NAN;
   windDirectionDeg = NAN;
+  lastWeatherFetch = 0;
+#endif
+#if DESKBUDDY_KP_INDEX
   kpIndex = NAN;
+  lastKpFetch = 0;
+#endif
+#if DESKBUDDY_SUN_TIMES
   sunriseMin = -1;
   sunsetMin = -1;
   lastSunYmd = -1;
-  lastWeatherFetch = 0;
-  lastKpFetch = 0;
+#endif
   dataDirty = true;
   pageDirty = true;
 }
@@ -1257,8 +1536,7 @@ void resetDataCaches() {
 // =========================================================
 bool readTouchXY(int& sx, int& sy) {
   if (!ts.touched()) return false;
-
-  TS_Point p = ts.getPoint();
+  const TS_Point p = ts.getPoint();
   if (p.z < 80 || p.z > 4000) return false;
 
   int x = map(p.x, TOUCH_X_MIN, TOUCH_X_MAX, 0, SCREEN_W);
@@ -1270,24 +1548,50 @@ bool readTouchXY(int& sx, int& sy) {
   if (TOUCH_SWAP_XY) { int tmp = x; x = y; y = tmp; }
   if (TOUCH_FLIP_X)  x = (SCREEN_W - 1) - x;
   if (TOUCH_FLIP_Y)  y = (SCREEN_H - 1) - y;
+  if (screenRotated) {
+    x = (SCREEN_W - 1) - x;
+    y = (SCREEN_H - 1) - y;
+  }
 
   sx = x;
   sy = y;
   return true;
 }
 
+#if DESKBUDDY_SD_WAV
+static bool handleAudioListGesture(bool down, bool newContact, int x, int y);
+#endif
+
 bool touchNewPress(int& tx, int& ty) {
   static bool wasDown = false;
   static unsigned long lastPressMs = 0;
+  const unsigned long now = millis();
+#if DESKBUDDY_SD_WAV
+  static unsigned long lastSampleMs = 0;
+  const CydMusicState music = cydMusicState();
+  // SD and touch share SPI. Avoid reconfiguring the bus on every UI iteration.
+  if ((music == CydMusicState::Opening || music == CydMusicState::Playing) &&
+      now - lastSampleMs < 32) return false;
+#endif
+
+  CydSpiLock touch(CydSpiDevice::Touch, 0);
+  if (!touch) return false;
+#if DESKBUDDY_SD_WAV
+  lastSampleMs = now;
+#endif
 
   bool down = false;
   int x = 0, y = 0;
 
   if (readTouchXY(x, y)) down = true;
 
+#if DESKBUDDY_SD_WAV
+  if (handleAudioListGesture(down, !wasDown, x, y)) {
+    wasDown = down;
+    return false;
+  }
+#endif
   bool fire = false;
-  unsigned long now = millis();
-
   if (down && !wasDown && (now - lastPressMs > 220)) {
     fire = true;
     lastPressMs = now;
@@ -1302,8 +1606,19 @@ bool touchNewPress(int& tx, int& ty) {
 // =========================================================
 // API
 // =========================================================
+#if DESKBUDDY_WEATHER_FEEDS
+static bool hasTlsBufferSpace() {
+  constexpr uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+  constexpr size_t input = MBEDTLS_SSL_IN_CONTENT_LEN;
+  constexpr size_t output = MBEDTLS_SSL_OUT_CONTENT_LEN;
+  return heap_caps_get_free_size(caps) > input + output &&
+      heap_caps_get_largest_free_block(caps) > std::max(input, output);
+}
+#endif
+
+#if DESKBUDDY_SUN_TIMES
 bool fetchSunriseSunset() {
-  if (WiFi.status() != WL_CONNECTED) return false;
+  if (WiFi.status() != WL_CONNECTED || !hasTlsBufferSpace()) return false;
 
   WiFiClientSecure client;
   client.setInsecure();
@@ -1376,21 +1691,23 @@ void ensureSunTimesForToday() {
     if (fetchSunriseSunset()) dataDirty = true;
   }
 }
+#endif
 
-bool fetchWeather() {
-  if (WiFi.status() != WL_CONNECTED) return false;
-
-  WiFiClientSecure client;
-  client.setInsecure();
-
-  String url = String("https://api.open-meteo.com/v1/forecast?latitude=") + String(LAT, 4) +
-               "&longitude=" + String(LNG, 4) +
+#if DESKBUDDY_FORECAST
+static bool requestForecast(WiFiClient &client, bool secure, String &body) {
+  // The low-memory HTTP fallback sends city-level coordinates and no credentials.
+  const int precision = secure ? 4 : 1;
+  String url = String(secure ? "https://" : "http://") + "api.open-meteo.com/v1/forecast?latitude=" + String(LAT, precision) +
+               "&longitude=" + String(LNG, precision) +
                "&current=temperature_2m,wind_speed_10m,wind_direction_10m,uv_index" +
-               "&hourly=precipitation" +
+               "&hourly=precipitation,precipitation_probability" +
                "&daily=temperature_2m_max,temperature_2m_min" +
-               "&forecast_days=1&timezone=auto&wind_speed_unit=ms";
+               "&forecast_days=1&forecast_hours=" + String(RAIN_FORECAST_HOURS) +
+               "&timeformat=unixtime&timezone=auto&wind_speed_unit=ms";
 
   HTTPClient http;
+  http.setConnectTimeout(3500);
+  http.setTimeout(3500);
   if (!http.begin(client, url)) return false;
 
   int code = http.GET();
@@ -1399,8 +1716,29 @@ bool fetchWeather() {
     return false;
   }
 
-  String body = http.getString();
+  body = http.getString();
   http.end();
+  return true;
+}
+
+bool fetchWeather() {
+  if (WiFi.status() != WL_CONNECTED) return false;
+
+  String body;
+  bool secure = false;
+  if (hasTlsBufferSpace()) {
+    WiFiClientSecure client;
+    client.setInsecure();
+    secure = requestForecast(client, true, body);
+    if (!secure) {
+      char error[64];
+      if (client.lastError(error, sizeof(error)) != MBEDTLS_ERR_SSL_ALLOC_FAILED) return false;
+    }
+  }
+  if (!secure) {
+    WiFiClient client;
+    if (!requestForecast(client, false, body)) return false;
+  }
 
   JsonDocument doc;
   if (deserializeJson(doc, body)) return false;
@@ -1417,45 +1755,38 @@ bool fetchWeather() {
   if (maxTemps && !maxTemps.isNull() && maxTemps.size() > 0) tempMaxC = maxTemps[0] | NAN;
   if (minTemps && !minTemps.isNull() && minTemps.size() > 0) tempMinC = minTemps[0] | NAN;
 
-  JsonArray times = doc["hourly"]["time"];
-  JsonArray precs = doc["hourly"]["precipitation"];
-
-  if (times && precs) {
-    time_t nowT = time(nullptr);
-    struct tm tmNow;
-    localtime_r(&nowT, &tmNow);
-
-    char key[20];
-    strftime(key, sizeof(key), "%Y-%m-%dT%H:00", &tmNow);
-
-    int idx = -1;
-    for (int i = 0; i < (int)times.size(); i++) {
-      const char* t = times[i];
-      if (t && String(t).startsWith(key)) {
-        idx = i;
-        break;
-      }
-    }
-    if (idx < 0) idx = 0;
-    precipMm = precs[idx] | NAN;
+  const JsonObjectConst hourly = doc["hourly"];
+  for (size_t i = 0; i < RAIN_FORECAST_HOURS; ++i) {
+    RainForecast &forecast = rainForecasts[i];
+    forecast.endsAt = hourly["time"][i] | time_t{0};
+    forecast.amountMm = hourly["precipitation"][i] | NAN;
+    const int chance = hourly["precipitation_probability"][i] | -1;
+    forecast.chance = chance >= 0 && chance <= 100 ? chance : -1;
   }
+  rainApiTime = doc["current"]["time"] | time_t{0};
+  rainFetchMs = millis();
 
   lastWeatherFetch = time(nullptr);
   lastSyncTime = lastWeatherFetch;
+  Serial.println(secure ? "Weather: HTTPS forecast updated" : "Weather: city-level forecast updated");
+  const RainForecast *forecast = currentRainForecast();
+  if (forecast && forecast->chance >= 0) Serial.printf("Weather: %d%% precipitation chance this hour\n", forecast->chance);
   return true;
 }
 
 void ensureWeather() {
   time_t nowT = time(nullptr);
-  if ((isnan(tempC) || isnan(tempMinC) || isnan(tempMaxC) || isnan(precipMm) || isnan(windSpeedMs) || isnan(windDirectionDeg) || isnan(uvIndex) ||
+  if ((isnan(tempC) || isnan(tempMinC) || isnan(tempMaxC) || isnan(windSpeedMs) || isnan(windDirectionDeg) || isnan(uvIndex) ||
        (nowT - lastWeatherFetch) > WEATHER_INTERVAL_SEC) &&
       WiFi.status() == WL_CONNECTED) {
     if (fetchWeather()) dataDirty = true;
   }
 }
+#endif
 
+#if DESKBUDDY_KP_INDEX
 bool fetchKpIndex() {
-  if (WiFi.status() != WL_CONNECTED) return false;
+  if (WiFi.status() != WL_CONNECTED || !hasTlsBufferSpace()) return false;
 
   WiFiClientSecure client;
   client.setInsecure();
@@ -1500,6 +1831,21 @@ void ensureKpIndex() {
     if (fetchKpIndex()) dataDirty = true;
   }
 }
+#endif
+
+#if DESKBUDDY_WEATHER_METRICS
+static void updateWeatherMetrics() {
+#if DESKBUDDY_FORECAST
+  ensureWeather();
+#endif
+#if DESKBUDDY_SUN_TIMES
+  ensureSunTimesForToday();
+#endif
+#if DESKBUDDY_KP_INDEX
+  ensureKpIndex();
+#endif
+}
+#endif
 
 // =========================================================
 // DRAW HELPERS
@@ -1522,8 +1868,9 @@ void drawTopBar(const String& title) {
 
   // Power button (rightmost)
   const int bx = SCREEN_W - bs - 6;
-  uint16_t pwrBg = (sleepDimmed || sleepOff) ? COL_ACCENT : COL_PANEL;
-  uint16_t pwrFg = (sleepDimmed || sleepOff) ? TFT_BLACK : COL_TEXT;
+  const bool backlightDimmed = isBacklightDimmed() || sleepOff;
+  uint16_t pwrBg = backlightDimmed ? COL_ACCENT : COL_PANEL;
+  uint16_t pwrFg = backlightDimmed ? TFT_BLACK : COL_TEXT;
   tft.fillRoundRect(bx, by, bs, bs, 7, pwrBg);
   tft.drawRoundRect(bx, by, bs, bs, 7, COL_ACCENT);
   const int cx = bx + 12;
@@ -1554,7 +1901,10 @@ void drawNavBar() {
 
   for (int i = 0; i < NAV_COUNT; i++) {
     int bx = i * btnW;
-    bool active = (currentPage == NAV_PAGES[i]);
+    bool active = currentPage == navTabs[i].page;
+#if DESKBUDDY_NWS_ALERTS && DESKBUDDY_WEATHER_METRICS
+    active = active || (currentPage == PAGE_WEATHER_ALERTS && navTabs[i].page == PAGE_WEATHER);
+#endif
 
     uint16_t bg = active ? COL_ACCENT : COL_PANEL;
     uint16_t fg = active ? TFT_BLACK : COL_TEXT;
@@ -1564,41 +1914,42 @@ void drawNavBar() {
 
     tft.setTextDatum(MC_DATUM);
     tft.setTextColor(fg, bg);
-    tft.drawString(NAV_NAMES[i], bx + btnW / 2, y + NAV_H / 2, 1);
+    tft.drawString(navTabs[i].label, bx + btnW / 2, y + NAV_H / 2, 1);
   }
 
   tft.setTextDatum(TL_DATUM);
 }
 
-void makeSpriteCard(TFT_eSprite& spr, int w, int h, bool accent = false) {
-  spr.setColorDepth(16);
-  spr.createSprite(w, h);
-  spr.fillSprite(COL_BG);
-  spr.fillRoundRect(0, 0, w, h, 10, COL_PANEL);
-  spr.drawRoundRect(0, 0, w, h, 10, accent ? COL_ACCENT : COL_STROKE);
+static void beginHomeWidget(int x, int y, int w, int h, bool accent) {
+  tft.startWrite();
+  tft.setClipRect(x, y, w, h);
+  drawCard(x, y, w, h, accent);
+  tft.setTextDatum(TL_DATUM);
 }
 
-void pushSpriteAndDelete(TFT_eSprite& spr, int x, int y) {
-  spr.pushSprite(x, y, COL_BG);
-  spr.deleteSprite();
+static void finishHomeWidget() {
+  tft.clearClipRect();
+  tft.endWrite();
 }
 
-void drawCleanSunIcon(TFT_eSprite& spr, int cx, int cy, uint16_t c) {
-  spr.fillCircle(cx, cy, 4, c);
-  spr.drawLine(cx, cy - 9, cx, cy - 7, c);
-  spr.drawLine(cx, cy + 7, cx, cy + 9, c);
-  spr.drawLine(cx - 9, cy, cx - 7, cy, c);
-  spr.drawLine(cx + 7, cy, cx + 9, cy, c);
-  spr.drawLine(cx - 6, cy - 6, cx - 5, cy - 5, c);
-  spr.drawLine(cx + 5, cy - 5, cx + 6, cy - 6, c);
-  spr.drawLine(cx - 6, cy + 6, cx - 5, cy + 5, c);
-  spr.drawLine(cx + 5, cy + 5, cx + 6, cy + 6, c);
+#if DESKBUDDY_SUN_TIMES
+static void drawCleanSunIcon(int cx, int cy, uint16_t c) {
+  tft.fillCircle(cx, cy, 4, c);
+  tft.drawLine(cx, cy - 9, cx, cy - 7, c);
+  tft.drawLine(cx, cy + 7, cx, cy + 9, c);
+  tft.drawLine(cx - 9, cy, cx - 7, cy, c);
+  tft.drawLine(cx + 7, cy, cx + 9, cy, c);
+  tft.drawLine(cx - 6, cy - 6, cx - 5, cy - 5, c);
+  tft.drawLine(cx + 5, cy - 5, cx + 6, cy - 6, c);
+  tft.drawLine(cx - 6, cy + 6, cx - 5, cy + 5, c);
+  tft.drawLine(cx + 5, cy + 5, cx + 6, cy + 6, c);
 }
 
-void drawMoonIcon(TFT_eSprite& spr, int cx, int cy, uint16_t c) {
-  spr.fillCircle(cx, cy, 6, c);
-  spr.fillCircle(cx + 4, cy - 2, 6, COL_PANEL);
+static void drawMoonIcon(int cx, int cy, uint16_t c) {
+  tft.fillCircle(cx, cy, 6, c);
+  tft.fillCircle(cx + 4, cy - 2, 6, COL_PANEL);
 }
+#endif
 
 int drawWrappedTextLimited(int x, int y, int maxW, const String& text, int font, uint16_t fg, uint16_t bg, int maxLines) {
   tft.setTextDatum(TL_DATUM);
@@ -1682,9 +2033,9 @@ int drawWrappedTextLimited(int x, int y, int maxW, const String& text, int font,
 }
 
 // =========================================================
-// HOME SPRITES
+// HOME WIDGETS
 // =========================================================
-void drawClockCardSprite(bool force = false) {
+void drawClockCard(bool force = false) {
   const int x = 8, y = PAGE_ROW1_Y, w = 224, h = HOME_WIDGET_H;
 
   time_t now = time(nullptr);
@@ -1694,84 +2045,87 @@ void drawClockCardSprite(bool force = false) {
   String timeBuf = formatClockParts(tmNow, true);
   String dateBuf = formatDateParts(tmNow);
 
+#if DESKBUDDY_SUN_TIMES
   String sr = formatMinuteOfDay(sunriseMin);
   String ss = formatMinuteOfDay(sunsetMin);
+#endif
 
-  String weekBuf = "W" + weekNumberText();
-  String combined = timeBuf + "|" + dateBuf + "|" + weekBuf + "|" + sr + "|" + ss + "|" +
-                    tz2Key + "|" + tz2Label + "|" +
-                    String(COL_ACCENT) + "|" + String(COL_TEXT);
-
-  if (!force && combined == cacheClock) return;
-  cacheClock = combined;
-
-  makeSpriteCard(sprClock, w, h, true);
-
-  sprClock.setTextDatum(TL_DATUM);
-
-  sprClock.setTextColor(COL_TEXT, COL_PANEL);
-  if (useUsRegionFormat()) {
-    int splitAt = timeBuf.lastIndexOf(' ');
-    String clockMain = splitAt > 0 ? timeBuf.substring(0, splitAt) : timeBuf;
-    String clockSuffix = splitAt > 0 ? timeBuf.substring(splitAt + 1) : "";
-    sprClock.drawString(clockMain, 10, 11, 4);
-    if (clockSuffix.length() > 0) {
-      int suffixX = 10 + sprClock.textWidth(clockMain.c_str(), lgfxFont(4)) + 4;
-      sprClock.drawString(clockSuffix, suffixX, 18, 2);
-    }
-  } else {
-    sprClock.drawString(timeBuf, 10, 11, 4);
-  }
-
-  sprClock.setTextColor(COL_DIM, COL_PANEL);
-  sprClock.drawString(dateBuf, 10, 45, 2);
-  int dateTextW = sprClock.textWidth(dateBuf.c_str(), lgfxFont(2));
-  sprClock.drawString(weekBuf, 10 + dateTextW + 7, 45, 2);
-
+  const String weekBuf = "W" + weekNumberText();
+  String contextClock;
   if (tz2Key.length() > 0 && tz2Label.length() > 0) {
     const char* posix2 = timezonePosixByKey(tz2Key);
     setenv("TZ", posix2, 1); tzset();
     struct tm tm2; localtime_r(&now, &tm2);
     setenv("TZ", timezonePosixByKey(timezoneKey), 1); tzset();
-    String t2Buf = formatClockParts(tm2, false);
-    sprClock.setTextColor(COL_ACCENT, COL_PANEL);
-    sprClock.drawString(tz2Label + " " + t2Buf, 10, 57, 1);
+    contextClock = tz2Label + " " + formatClockParts(tm2, false);
+  }
+  String details = dateBuf + "|" + weekBuf + "|" + contextClock;
+#if DESKBUDDY_SUN_TIMES
+  details += "|" + sr + "|" + ss;
+#endif
+  const bool redrawCard = force || cacheClock.isEmpty();
+  const bool redrawTime = redrawCard || timeBuf != cacheClock;
+  const bool redrawDetails = redrawCard || details != cacheClockDetails;
+  if (!redrawTime && !redrawDetails) return;
+
+  tft.startWrite();
+  if (redrawCard) drawCard(x, y, w, h, true);
+  tft.setTextDatum(TL_DATUM);
+  if (redrawTime) {
+    tft.fillRect(x + 10, y + 11, 131, 32, COL_PANEL);
+    tft.setTextColor(COL_TEXT, COL_PANEL);
+    const int splitAt = useUsRegionFormat() ? timeBuf.lastIndexOf(' ') : -1;
+    const String clockMain = splitAt > 0 ? timeBuf.substring(0, splitAt) : timeBuf;
+    tft.drawString(clockMain, x + 10, y + 11, 4);
+    if (splitAt > 0) {
+      const int suffixX = x + 14 + tft.textWidth(clockMain.c_str(), lgfxFont(4));
+      tft.drawString(timeBuf.substring(splitAt + 1), suffixX, y + 18, 2);
+    }
+    cacheClock = timeBuf;
   }
 
-  drawCleanSunIcon(sprClock, 151, 22, COL_ACCENT);
-  drawMoonIcon(sprClock, 151, 50, COL_ACCENT);
-
-  sprClock.setTextColor(COL_ACCENT, COL_PANEL);
-  sprClock.drawString(sr, 165, 15, 2);
-  sprClock.drawString(ss, 165, 43, 2);
-
-  pushSpriteAndDelete(sprClock, x, y);
+  if (redrawDetails) {
+    tft.fillRect(x + 10, y + 45, 131, 22, COL_PANEL);
+    tft.fillRect(x + 142, y + 12, 78, 48, COL_PANEL);
+    tft.setTextColor(COL_DIM, COL_PANEL);
+    tft.drawString(dateBuf, x + 10, y + 45, 2);
+    const int dateTextW = tft.textWidth(dateBuf.c_str(), lgfxFont(2));
+    tft.drawString(weekBuf, x + 17 + dateTextW, y + 45, 2);
+    tft.setTextColor(COL_ACCENT, COL_PANEL);
+    if (!contextClock.isEmpty()) tft.drawString(contextClock, x + 10, y + 57, 1);
+#if DESKBUDDY_SUN_TIMES
+    drawCleanSunIcon(x + 151, y + 22, COL_ACCENT);
+    drawMoonIcon(x + 151, y + 50, COL_ACCENT);
+    tft.drawString(sr, x + 165, y + 15, 2);
+    tft.drawString(ss, x + 165, y + 43, 2);
+#endif
+    cacheClockDetails = details;
+  }
+  tft.endWrite();
 }
 
-void drawWeatherStyleMetricSprite(int x, int y, int w, int h, const char* label, const String& value, String& cache, bool force = false, const String& detail = "") {
+void drawWeatherStyleMetricCard(int x, int y, int w, int h, const char* label, const String& value, String& cache, bool force = false, const String& detail = "") {
   String combined = String(label) + "|" + value + "|" + detail + "|" + String(COL_PANEL) + "|" +
                     String(COL_STROKE) + "|" + String(COL_TEXT);
 
   if (!force && combined == cache) return;
-  cache = combined;
+  beginHomeWidget(x, y, w, h, true);
+  tft.setTextColor(COL_DIM, COL_PANEL);
+  tft.drawString(label, x + 10, y + 8, 2);
 
-  makeSpriteCard(sprSmall, w, h, true);
-
-  sprSmall.setTextDatum(TL_DATUM);
-  sprSmall.setTextColor(COL_DIM, COL_PANEL);
-  sprSmall.drawString(label, 10, 8, 2);
-
-  sprSmall.setTextColor(COL_TEXT, COL_PANEL);
-  sprSmall.drawString(value, 10, 28, 4);
+  tft.setTextColor(COL_TEXT, COL_PANEL);
+  tft.drawString(value, x + 10, y + 28, 4);
 
   if (detail.length() > 0) {
-    sprSmall.setTextColor(COL_ACCENT, COL_PANEL);
-    sprSmall.drawString(detail, 10, 52, 1);
+    tft.setTextColor(COL_ACCENT, COL_PANEL);
+    tft.drawString(detail, x + 10, y + 52, 1);
   }
 
-  pushSpriteAndDelete(sprSmall, x, y);
+  finishHomeWidget();
+  cache = combined;
 }
 
+#if DESKBUDDY_SUN_TIMES
 void drawSunEventWidget(int x, int y, int w, int h, String& cache, bool force = false) {
   String label = nextSunLabel();
   String value = nextSunTimeText();
@@ -1779,30 +2133,28 @@ void drawSunEventWidget(int x, int y, int w, int h, String& cache, bool force = 
                     String(COL_STROKE) + "|" + String(COL_TEXT) + "|" + String(COL_ACCENT);
 
   if (!force && combined == cache) return;
-  cache = combined;
+  beginHomeWidget(x, y, w, h, true);
+  tft.setTextColor(COL_DIM, COL_PANEL);
+  tft.drawString(label, x + 10, y + 8, 2);
 
-  makeSpriteCard(sprSmall, w, h, true);
-
-  sprSmall.setTextDatum(TL_DATUM);
-  sprSmall.setTextColor(COL_DIM, COL_PANEL);
-  sprSmall.drawString(label, 10, 8, 2);
-
-  sprSmall.setTextColor(COL_TEXT, COL_PANEL);
+  tft.setTextColor(COL_TEXT, COL_PANEL);
   if (useUsRegionFormat()) {
     int splitAt = value.lastIndexOf(' ');
     String mainValue = splitAt > 0 ? value.substring(0, splitAt) : value;
     String suffix = splitAt > 0 ? value.substring(splitAt + 1) : "";
-    sprSmall.drawString(mainValue, 10, 30, 4);
+    tft.drawString(mainValue, x + 10, y + 30, 4);
     if (suffix.length() > 0) {
-      int suffixX = 10 + sprSmall.textWidth(mainValue.c_str(), lgfxFont(4)) + 3;
-      sprSmall.drawString(suffix, suffixX, 35, 2);
+      int suffixX = x + 10 + tft.textWidth(mainValue.c_str(), lgfxFont(4)) + 3;
+      tft.drawString(suffix, suffixX, y + 35, 2);
     }
   } else {
-    sprSmall.drawString(value, 10, 30, 4);
+    tft.drawString(value, x + 10, y + 30, 4);
   }
 
-  pushSpriteAndDelete(sprSmall, x, y);
+  finishHomeWidget();
+  cache = combined;
 }
+#endif
 
 void drawFocusTimerWidget(int x, int y, int w, int h, String& cache, bool force = false) {
   String value = formatTimerClock(focusRemainingSec);
@@ -1812,44 +2164,74 @@ void drawFocusTimerWidget(int x, int y, int w, int h, String& cache, bool force 
                     "|" + String(pomodoroEnabled ? 1 : 0) + "|" + String(pomInBreak ? 1 : 0) + "|" + String(pomSessionCount);
 
   if (!force && combined == cache) return;
-  cache = combined;
-
-  makeSpriteCard(sprSmall, w, h, true);
-  sprSmall.setTextDatum(TL_DATUM);
+  beginHomeWidget(x, y, w, h, true);
 
   if (pomodoroEnabled) {
-    sprSmall.setTextColor(pomInBreak ? COL_GREEN : COL_ACCENT, COL_PANEL);
-    sprSmall.drawString(pomInBreak ? "BREAK" : "WORK", 10, 8, 2);
+    tft.setTextColor(pomInBreak ? COL_GREEN : COL_ACCENT, COL_PANEL);
+    tft.drawString(pomInBreak ? "BREAK" : "WORK", x + 10, y + 8, 2);
   } else {
-    sprSmall.setTextColor(COL_DIM, COL_PANEL);
-    sprSmall.drawString("Timer", 10, 8, 2);
+    tft.setTextColor(COL_DIM, COL_PANEL);
+    tft.drawString("Timer", x + 10, y + 8, 2);
   }
 
   if (focusMenuOpen && !pomodoroEnabled) {
-    sprSmall.setTextColor(COL_TEXT, COL_PANEL);
-    sprSmall.drawString("Select", 10, 22, 4);
-    sprSmall.setTextColor(COL_DIM, COL_PANEL);
-    sprSmall.drawString("duration", 10, 44, 2);
+    tft.setTextColor(COL_TEXT, COL_PANEL);
+    tft.drawString("Select", x + 10, y + 22, 4);
+    tft.setTextColor(COL_DIM, COL_PANEL);
+    tft.drawString("duration", x + 10, y + 44, 2);
   } else if (pomodoroEnabled && !focusTimerRunning && !focusTimerFinished) {
-    sprSmall.setTextColor(COL_DIM, COL_PANEL);
-    sprSmall.drawString("Tap to", 10, 26, 2);
-    sprSmall.drawString("start", 10, 42, 2);
+    tft.setTextColor(COL_DIM, COL_PANEL);
+    tft.drawString("Tap to", x + 10, y + 26, 2);
+    tft.drawString("start", x + 10, y + 42, 2);
   } else {
-    sprSmall.setTextColor(focusTimerFinished ? COL_GREEN : COL_TEXT, COL_PANEL);
-    sprSmall.drawString(value, 10, 24, 4);
+    tft.setTextColor(focusTimerFinished ? COL_GREEN : COL_TEXT, COL_PANEL);
+    tft.drawString(value, x + 10, y + 24, 4);
     if (pomodoroEnabled) {
       for (int i = 0; i < 4; i++) {
         uint16_t dc = (i < pomSessionCount % 4) ? COL_ACCENT : COL_STROKE;
-        sprSmall.fillCircle(10 + i * 12, 60, 4, dc);
+        tft.fillCircle(x + 10 + i * 12, y + 60, 4, dc);
       }
     } else {
-      sprSmall.setTextColor(COL_DIM, COL_PANEL);
-      sprSmall.drawString(hint, 10, 49, 1);
+      tft.setTextColor(COL_DIM, COL_PANEL);
+      tft.drawString(hint, x + 10, y + 49, 1);
     }
   }
 
-  pushSpriteAndDelete(sprSmall, x, y);
+  finishHomeWidget();
+  cache = combined;
 }
+
+#if DESKBUDDY_FORECAST
+static void drawRainCard(int x, int y, int w, int h, String &cache, bool force = false) {
+  const RainForecast *forecast = currentRainForecast();
+  const String amount = rainText(forecast ? forecast->amountMm : NAN);
+  const String chance = forecast && forecast->chance >= 0 ? String(forecast->chance) : String("--");
+  drawWeatherStyleMetricCard(x, y, w, h, "Rain", amount, cache, force, chance + "% this hour");
+}
+#endif
+
+#if DESKBUDDY_NOTES
+static void drawQuickNoteWidget(int x, int y, int w, int h, String &cache, bool force) {
+  int latest = 0;
+  while (latest + 1 < STICKY_COUNT && stickyNote[latest].isEmpty()) ++latest;
+  const String &note = stickyNote[latest];
+  if (!force && note == cache) return;
+
+  beginHomeWidget(x, y, w, h, false);
+  tft.setTextColor(COL_DIM, COL_PANEL);
+  tft.drawString("Quick Note", x + 10, y + 8, 2);
+  if (note.isEmpty()) {
+    tft.drawString("No quick notes yet", x + 10, y + 33, 1);
+  } else {
+    const int width = w - 20;
+    const int font = tft.textWidth(note.c_str(), lgfxFont(2)) <= width ? 2 : 1;
+    const int maxLines = (h - 28) / (tft.fontHeight(static_cast<uint8_t>(font)) + 2);
+    drawWrappedTextLimited(x + 10, y + 27, width, note, font, COL_TEXT, COL_PANEL, maxLines);
+  }
+  finishHomeWidget();
+  cache = note;
+}
+#endif
 
 void drawHomeSlotWidget(int slot, bool force = false) {
   int x, y, w, h;
@@ -1857,35 +2239,45 @@ void drawHomeSlotWidget(int slot, bool force = false) {
 
   switch (homeWidgetSlots[slot]) {
     case HOME_WIDGET_WEEK:
-      drawWeatherStyleMetricSprite(x, y, w, h, "Week", weekNumberText(), cacheHomeSlots[slot], force);
+      drawWeatherStyleMetricCard(x, y, w, h, "Week", weekNumberText(), cacheHomeSlots[slot], force);
       break;
     case HOME_WIDGET_TIMER:
       drawFocusTimerWidget(x, y, w, h, cacheHomeSlots[slot], force);
       break;
+#if DESKBUDDY_FORECAST
     case HOME_WIDGET_RAIN:
-      drawWeatherStyleMetricSprite(x, y, w, h, "Rain", rainText(), cacheHomeSlots[slot], force);
+      drawRainCard(x, y, w, h, cacheHomeSlots[slot], force);
       break;
     case HOME_WIDGET_OUTDOOR:
-      drawWeatherStyleMetricSprite(x, y, w, h, "Outdoor", tempText(), cacheHomeSlots[slot], force, tempRangeText());
-      break;
-    case HOME_WIDGET_KP:
-      drawWeatherStyleMetricSprite(x, y, w, h, "KP index", kpText(), cacheHomeSlots[slot], force, kpLevelText());
+      drawWeatherStyleMetricCard(x, y, w, h, "Outdoor", tempText(), cacheHomeSlots[slot], force, tempRangeText());
       break;
     case HOME_WIDGET_UV:
-      drawWeatherStyleMetricSprite(x, y, w, h, "UV index", uvText(), cacheHomeSlots[slot], force, uvLevelText());
+      drawWeatherStyleMetricCard(x, y, w, h, "UV index", uvText(), cacheHomeSlots[slot], force, uvLevelText());
       break;
     case HOME_WIDGET_WIND:
-      drawWeatherStyleMetricSprite(x, y, w, h, "Wind", windText(), cacheHomeSlots[slot], force, windDirectionText());
+      drawWeatherStyleMetricCard(x, y, w, h, "Wind", windText(), cacheHomeSlots[slot], force, windDirectionText());
       break;
+#endif
+#if DESKBUDDY_KP_INDEX
+    case HOME_WIDGET_KP:
+      drawWeatherStyleMetricCard(x, y, w, h, "KP index", kpText(), cacheHomeSlots[slot], force, kpLevelText());
+      break;
+#endif
+#if DESKBUDDY_SUN_TIMES
     case HOME_WIDGET_SUN:
       drawSunEventWidget(x, y, w, h, cacheHomeSlots[slot], force);
       break;
+#endif
     case HOME_WIDGET_HYDRATION:
       drawHydrationWidget(x, y, w, h, cacheHomeSlots[slot], force);
       break;
+#if DESKBUDDY_HABITS
     case HOME_WIDGET_HABITS:
       drawHabitsWidget(x, y, w, h, cacheHomeSlots[slot], force);
       break;
+#endif
+
+#if DESKBUDDY_HOME_ASSISTANT
     case HOME_WIDGET_HA1:
     case HOME_WIDGET_HA2:
     case HOME_WIDGET_HA3:
@@ -1893,12 +2285,19 @@ void drawHomeSlotWidget(int slot, bool force = false) {
       int hi = homeWidgetSlots[slot] - HOME_WIDGET_HA1;
       String lbl = haSensorLabel[hi].length() > 0 ? haSensorLabel[hi] : (String("HA ") + String(hi + 1));
       String val = haSensorValue[hi].length() > 0 ? haSensorValue[hi] : "--";
-      drawWeatherStyleMetricSprite(x, y, w, h, lbl.c_str(), val, cacheHomeSlots[slot], force, haSensorUnit[hi]);
+      drawWeatherStyleMetricCard(x, y, w, h, lbl.c_str(), val, cacheHomeSlots[slot], force, haSensorUnit[hi]);
       break;
     }
+#endif
+
     case HOME_WIDGET_COUNTDOWN:
       drawCountdownWidget(x, y, w, h, cacheHomeSlots[slot], force);
       break;
+#if DESKBUDDY_NOTES
+    case HOME_WIDGET_QUICK_NOTE:
+      drawQuickNoteWidget(x, y, w, h, cacheHomeSlots[slot], force);
+      break;
+#endif
   }
 }
 
@@ -1995,40 +2394,46 @@ void drawTimerDoneOverlay(bool force = false) {
 // =========================================================
 // REMINDER OVERLAYS
 // =========================================================
-void drawEyeBreakOverlay() {
-  unsigned long elapsed = millis() - eyeBreakStartMs;
-  int remaining = max(0, (int)((EYE_BREAK_DURATION_MS - elapsed) / 1000) + 1);
-  String key = String(remaining);
-  if (key == cacheEyeBreak) return;
-  cacheEyeBreak = key;
-
-  tft.fillScreen(COL_BG);
-  tft.fillRoundRect(20, 80, 200, 160, 14, COL_PANEL_ALT);
-  tft.drawRoundRect(20, 80, 200, 160, 14, COL_ACCENT);
-
-  tft.setTextColor(COL_ACCENT, COL_PANEL_ALT);
-  tft.drawCentreString("Eye break", 120, 98, 4);
-  tft.setTextColor(COL_TEXT, COL_PANEL_ALT);
-  tft.drawCentreString("Look 6m away", 120, 148, 2);
-  tft.setTextColor(COL_DIM, COL_PANEL_ALT);
-  tft.drawCentreString(String(remaining) + "s", 120, 172, 2);
-  tft.drawCentreString("or tap to dismiss", 120, 210, 1);
+static void dismissReminder(bool &active, unsigned long &lastDismissed) {
+  active = false;
+  lastDismissed = millis();
+  displayedReminderSeconds = REMINDER_REDRAW;
+  if (!timerDoneDialogOpen) applyDisplayBacklight();
+  pageDirty = true;
 }
 
-void drawMoveReminderOverlay() {
-  if (cacheMove == "1") return;
-  cacheMove = "1";
+static void drawReminderOverlay(const char *title, const String &text, bool autoClose) {
+  const unsigned long elapsed = std::min(millis() - reminderStartMs, REMINDER_AUTO_CLOSE_MS);
+  const int remaining = autoClose ? static_cast<int>((REMINDER_AUTO_CLOSE_MS - elapsed + 999) / 1000) : -1;
+  if (remaining == displayedReminderSeconds) return;
 
-  tft.fillScreen(COL_BG);
-  tft.fillRoundRect(20, 80, 200, 160, 14, COL_PANEL_ALT);
-  tft.drawRoundRect(20, 80, 200, 160, 14, COL_ACCENT);
+  if (displayedReminderSeconds == REMINDER_REDRAW) {
+    tft.fillScreen(COL_BG);
+    tft.fillRoundRect(20, 61, 200, 198, 14, COL_PANEL_ALT);
+    tft.drawRoundRect(20, 61, 200, 198, 14, COL_ACCENT);
+    tft.setTextColor(COL_ACCENT, COL_PANEL_ALT);
+    tft.drawCentreString(title, SCREEN_W / 2, 82, 4);
 
-  tft.setTextColor(COL_ACCENT, COL_PANEL_ALT);
-  tft.drawCentreString("Move!", 120, 98, 4);
-  tft.setTextColor(COL_TEXT, COL_PANEL_ALT);
-  tft.drawCentreString("Time to stretch", 120, 148, 2);
-  tft.setTextColor(COL_DIM, COL_PANEL_ALT);
-  tft.drawCentreString("Tap anywhere to dismiss", 120, 210, 1);
+    constexpr int width = 168;
+    const int textWidth = tft.textWidth(text.c_str(), lgfxFont(2));
+    if (textWidth <= width && text.indexOf('\n') < 0) {
+      tft.setTextColor(COL_TEXT, COL_PANEL_ALT);
+      tft.drawCentreString(text, SCREEN_W / 2, 143, 2);
+    } else {
+      const int font = textWidth <= width * 3 ? 2 : 1;
+      const int lines = 72 / (tft.fontHeight(static_cast<uint8_t>(font)) + 2);
+      drawWrappedTextLimited(36, 122, width, text, font, COL_TEXT, COL_PANEL_ALT, lines);
+    }
+    tft.setTextColor(COL_DIM, COL_PANEL_ALT);
+    tft.drawCentreString("Tap to dismiss", SCREEN_W / 2, 232, 1);
+  }
+
+  if (autoClose) {
+    tft.fillRect(88, 200, 64, 20, COL_PANEL_ALT);
+    tft.setTextColor(COL_DIM, COL_PANEL_ALT);
+    tft.drawCentreString(String(remaining) + "s", SCREEN_W / 2, 200, 2);
+  }
+  displayedReminderSeconds = remaining;
 }
 
 // =========================================================
@@ -2048,7 +2453,7 @@ void drawHomePageFull() {
   pageDirty = false;
   lastDrawnPage = PAGE_HOME;
 
-  drawClockCardSprite(true);
+  drawClockCard(true);
   for (int i = 0; i < HOME_SLOT_COUNT; i++) {
     drawHomeSlotWidget(i, true);
   }
@@ -2067,130 +2472,82 @@ void updateHomeDynamic() {
     return;
   }
 
-  drawClockCardSprite(false);
+  drawClockCard(false);
   for (int i = 0; i < HOME_SLOT_COUNT; i++) {
     drawHomeSlotWidget(i, false);
   }
+}
+
+#if DESKBUDDY_NWS_ALERTS && DESKBUDDY_WEATHER_METRICS
+constexpr int WEATHER_ALERTS_X = 104;
+constexpr int WEATHER_ALERTS_W = 68;
+static String weatherAlertsButton;
+static void updateWeatherAlertsButton();
+#endif
+
+#if DESKBUDDY_WEATHER_METRICS
+#if DESKBUDDY_FORECAST
+String weatherTempCache;
+String weatherRainCache;
+String weatherUvCache;
+String weatherWindCache;
+#endif
+#if DESKBUDDY_SUN_TIMES
+String weatherSunCache;
+#endif
+#if DESKBUDDY_KP_INDEX
+String weatherKpCache;
+#endif
+
+static void clearWeatherDisplayCache() {
+#if DESKBUDDY_FORECAST
+  weatherTempCache = "";
+  weatherRainCache = "";
+  weatherUvCache = "";
+  weatherWindCache = "";
+#endif
+#if DESKBUDDY_SUN_TIMES
+  weatherSunCache = "";
+#endif
+#if DESKBUDDY_KP_INDEX
+  weatherKpCache = "";
+#endif
+#if DESKBUDDY_NWS_ALERTS
+  weatherAlertsButton = "";
+#endif
 }
 
 void drawWeatherPageFull() {
   tft.fillScreen(COL_BG);
   drawTopBar("Weather");
   drawNavBar();
-
-  drawCard(8, PAGE_ROW1_Y, 108, PAGE_WIDGET_H, true);
-  drawCard(124, PAGE_ROW1_Y, 108, PAGE_WIDGET_H, true);
-  drawCard(8, PAGE_ROW2_Y, 108, PAGE_WIDGET_H, true);
-  drawCard(124, PAGE_ROW2_Y, 108, PAGE_WIDGET_H, true);
-  drawCard(8, PAGE_ROW3_Y, 108, PAGE_WIDGET_H, true);
-  drawCard(124, PAGE_ROW3_Y, 108, PAGE_WIDGET_H, true);
-
+  clearWeatherDisplayCache();
   pageDirty = false;
   lastDrawnPage = PAGE_WEATHER;
-
-  lastTempText = "";
-  lastRainText = "";
-  lastUvText = "";
-  lastUvLevelText = "";
-  lastKpText = "";
-  lastKpLevelText = "";
-  lastWindText = "";
-  lastWindDirText = "";
-  lastNextSunLabel = "";
-  lastNextSunTime = "";
 }
 
 void updateWeatherDynamic() {
-  String t = tempText();
-  String tr = tempRangeText();
-  String tempCombined = t + "|" + tr;
-  if (tempCombined != lastTempText) {
-    tft.fillRect(18, PAGE_ROW1_Y + 30, 88, 30, COL_PANEL);
-    tft.setTextColor(COL_DIM, COL_PANEL);
-    tft.drawString("Outdoor", 18, PAGE_ROW1_Y + 8, 2);
-    tft.setTextColor(COL_TEXT, COL_PANEL);
-    tft.drawString(t, 18, PAGE_ROW1_Y + 30, 4);
-    tft.setTextColor(COL_ACCENT, COL_PANEL);
-    tft.drawString(tr, 18, PAGE_ROW1_Y + 54, 1);
-    lastTempText = tempCombined;
-  }
-
-  String r = rainText();
-  if (r != lastRainText) {
-    tft.fillRect(134, PAGE_ROW1_Y + 30, 88, 24, COL_PANEL);
-    tft.setTextColor(COL_DIM, COL_PANEL);
-    tft.drawString("Rain", 134, PAGE_ROW1_Y + 8, 2);
-    tft.setTextColor(COL_TEXT, COL_PANEL);
-    tft.drawString(r, 134, PAGE_ROW1_Y + 30, 4);
-    lastRainText = r;
-  }
-
-  String u = uvText();
-  String ul = uvLevelText();
-  if (u != lastUvText || ul != lastUvLevelText || dataDirty) {
-    tft.fillRect(18, PAGE_ROW2_Y + 30, 88, 30, COL_PANEL);
-    tft.setTextColor(COL_DIM, COL_PANEL);
-    tft.drawString("UV index", 18, PAGE_ROW2_Y + 8, 2);
-    tft.setTextColor(COL_TEXT, COL_PANEL);
-    tft.drawString(u, 18, PAGE_ROW2_Y + 28, 4);
-    tft.setTextColor(COL_ACCENT, COL_PANEL);
-    tft.drawString(ul, 18, PAGE_ROW2_Y + 52, 1);
-    lastUvText = u;
-    lastUvLevelText = ul;
-  }
-
-  String w = windText();
-  String wd = windDirectionText();
-  if (w != lastWindText || wd != lastWindDirText) {
-    tft.fillRect(134, PAGE_ROW2_Y + 30, 88, 30, COL_PANEL);
-    tft.setTextColor(COL_DIM, COL_PANEL);
-    tft.drawString("Wind", 134, PAGE_ROW2_Y + 8, 2);
-    tft.setTextColor(COL_TEXT, COL_PANEL);
-    tft.drawString(w, 134, PAGE_ROW2_Y + 28, 4);
-    tft.setTextColor(COL_ACCENT, COL_PANEL);
-    tft.drawString(wd, 134, PAGE_ROW2_Y + 52, 1);
-    lastWindText = w;
-    lastWindDirText = wd;
-  }
-
-  String nl = nextSunLabel();
-  String nt = nextSunTimeText();
-  if (nl != lastNextSunLabel || nt != lastNextSunTime) {
-    tft.fillRect(18, PAGE_ROW3_Y + 24, 88, 30, COL_PANEL);
-    tft.setTextColor(COL_DIM, COL_PANEL);
-    tft.drawString(nl, 18, PAGE_ROW3_Y + 8, 2);
-    tft.setTextColor(COL_TEXT, COL_PANEL);
-    if (useUsRegionFormat()) {
-      int splitAt = nt.lastIndexOf(' ');
-      String sunMain = splitAt > 0 ? nt.substring(0, splitAt) : nt;
-      String sunSuffix = splitAt > 0 ? nt.substring(splitAt + 1) : "";
-      tft.drawString(sunMain, 18, PAGE_ROW3_Y + 26, 4);
-      if (sunSuffix.length() > 0) {
-        int suffixX = 18 + tft.textWidth(sunMain.c_str(), lgfxFont(4)) + 3;
-        tft.drawString(sunSuffix, suffixX, PAGE_ROW3_Y + 31, 2);
-      }
-    } else {
-      tft.drawString(nt, 18, PAGE_ROW3_Y + 26, 4);
-    }
-    lastNextSunLabel = nl;
-    lastNextSunTime = nt;
-  }
-
-  String k = kpText();
-  String kl = kpLevelText();
-  if (k != lastKpText || kl != lastKpLevelText || dataDirty) {
-    tft.fillRect(134, PAGE_ROW3_Y + 30, 88, 30, COL_PANEL);
-    tft.setTextColor(COL_DIM, COL_PANEL);
-    tft.drawString("KP index", 134, PAGE_ROW3_Y + 8, 2);
-    tft.setTextColor(COL_TEXT, COL_PANEL);
-    tft.drawString(k, 134, PAGE_ROW3_Y + 28, 4);
-    tft.setTextColor(COL_ACCENT, COL_PANEL);
-    tft.drawString(kl, 134, PAGE_ROW3_Y + 52, 1);
-    lastKpText = k;
-    lastKpLevelText = kl;
-  }
+#if DESKBUDDY_NWS_ALERTS
+  updateWeatherAlertsButton();
+#endif
+#if DESKBUDDY_FORECAST
+  drawWeatherStyleMetricCard(8, PAGE_ROW1_Y, 108, PAGE_WIDGET_H, "Outdoor", tempText(), weatherTempCache, false, tempRangeText());
+  drawRainCard(124, PAGE_ROW1_Y, 108, PAGE_WIDGET_H, weatherRainCache);
+  drawWeatherStyleMetricCard(8, PAGE_ROW2_Y, 108, PAGE_WIDGET_H, "UV index", uvText(), weatherUvCache, false, uvLevelText());
+  drawWeatherStyleMetricCard(124, PAGE_ROW2_Y, 108, PAGE_WIDGET_H, "Wind", windText(), weatherWindCache, false, windDirectionText());
+#endif
+  constexpr int extraRow = DESKBUDDY_FORECAST ? PAGE_ROW3_Y : PAGE_ROW1_Y;
+#if DESKBUDDY_SUN_TIMES
+  drawSunEventWidget(8, extraRow, 108, PAGE_WIDGET_H, weatherSunCache);
+#endif
+#if DESKBUDDY_KP_INDEX
+  constexpr int kpX = DESKBUDDY_SUN_TIMES ? 124 : 8;
+  drawWeatherStyleMetricCard(kpX, extraRow, 108, PAGE_WIDGET_H, "KP index", kpText(), weatherKpCache, false, kpLevelText());
+#endif
 }
+#endif
 
+#if DESKBUDDY_NOTES
 void drawNotesPageFull() {
   tft.fillScreen(COL_BG);
   drawTopBar("Notes");
@@ -2217,28 +2574,145 @@ void updateNotesDynamic() {
   // Show sticky notes first (if any)
   for (int i = 0; i < STICKY_COUNT; i++) {
     if (stickyNote[i].length() == 0) continue;
-    tft.fillRoundRect(18, y, 200, 22, 4, COL_PANEL_ALT);
-    tft.drawRoundRect(18, y, 200, 22, 4, COL_ACCENT);
-    tft.setTextColor(COL_ACCENT, COL_PANEL_ALT);
-    tft.drawString(stickyNote[i].substring(0, 32), 24, y + 6, 1);
-    y += 26;
+    const int width = 188;
+    const bool singleLine = stickyNote[i].indexOf('\n') < 0 && tft.textWidth(stickyNote[i].c_str(), lgfxFont(1)) <= width;
+    const int height = singleLine ? 22 : 4 * (tft.fontHeight(uint8_t(1)) + 2) + 10;
+    tft.fillRoundRect(18, y, 200, height, 4, COL_PANEL_ALT);
+    tft.drawRoundRect(18, y, 200, height, 4, COL_ACCENT);
+    drawWrappedTextLimited(24, y + 6, width, stickyNote[i], 1, COL_ACCENT, COL_PANEL_ALT, singleLine ? 1 : 4);
+    y += height + 4;
   }
   if (y > 54) { tft.drawFastHLine(18, y + 2, 204, COL_STROKE); y += 8; }
 
   // Then the regular notes
-  if (y < 240) drawWrappedTextLimited(18, y, 198, notesText, 2, COL_TEXT, COL_PANEL, 8);
+  const int noteLines = std::min(8, (250 - y) / (tft.fontHeight(uint8_t(2)) + 2));
+  if (noteLines > 0) drawWrappedTextLimited(18, y, 198, notesText, 2, COL_TEXT, COL_PANEL, noteLines);
 }
+#endif
+
+constexpr int STATUS_WIFI_Y = 42;
+constexpr int STATUS_IP_Y = 105;
+constexpr int STATUS_SYSTEM_H = 56;
+constexpr int STATUS_SD_X = 104;
+constexpr int STATUS_SD_W = 68;
+#if DESKBUDDY_BLUETOOTH
+constexpr int STATUS_BLUETOOTH_Y = 148;
+constexpr int STATUS_SYSTEM_Y = 212;
+constexpr int STATUS_TEST_X = 144;
+constexpr int STATUS_TEST_Y = STATUS_BLUETOOTH_Y + 33;
+constexpr int STATUS_TEST_W = 78;
+constexpr int STATUS_TEST_H = 20;
+static const char *lastBluetoothStatus = nullptr;
+#else
+constexpr int STATUS_SYSTEM_Y = 148;
+#endif
+
+static void drawActionButton(int x, int y, int width, int height, const char *label, bool enabled) {
+  const uint16_t color = enabled ? COL_ACCENT : COL_PANEL_ALT;
+  tft.fillRoundRect(x, y, width, height, 8, color);
+  tft.drawRoundRect(x, y, width, height, 8, enabled ? COL_ACCENT : COL_STROKE);
+  tft.setTextColor(enabled ? TFT_BLACK : COL_DIM, color);
+  tft.setTextDatum(middle_center);
+  tft.drawString(label, x + width / 2, y + height / 2, 2);
+  tft.setTextDatum(top_left);
+}
+
+#if DESKBUDDY_NWS_ALERTS
+static const char *weatherAlertsStatus() {
+  switch (nwsAlertState()) {
+    case NwsAlertState::Waiting: return "Waiting to check NWS alerts";
+    case NwsAlertState::Current: return nwsAlerts().count ? "Active NWS alerts" : "No active NWS alerts";
+    case NwsAlertState::OutsideCoverage: return "NWS does not cover this location";
+    case NwsAlertState::Unavailable: return "NWS alerts unavailable";
+    case NwsAlertState::Stale: return "NWS alert check overdue";
+  }
+  return "NWS alerts unavailable";
+}
+
+#if DESKBUDDY_WEATHER_METRICS
+static void updateWeatherAlertsButton() {
+  String label = "Alerts";
+  if (nwsAlertState() == NwsAlertState::Current && nwsAlerts().count > 0) {
+    label += nwsAlerts().count > 9 ? " 9+" : " " + String(nwsAlerts().count);
+  }
+  if (label == weatherAlertsButton) return;
+  drawActionButton(WEATHER_ALERTS_X, 4, WEATHER_ALERTS_W, 25, label.c_str(), true);
+  weatherAlertsButton = label;
+}
+#endif
+
+static unsigned drawnAlertsRevision = 0;
+static NwsAlertState drawnAlertsState = NwsAlertState::Waiting;
+
+static void updateWeatherAlertsPage(bool force = false) {
+  const auto &data = nwsAlerts();
+  const NwsAlertState state = nwsAlertState();
+  if (!force && drawnAlertsRevision == data.revision && drawnAlertsState == state) return;
+  drawnAlertsRevision = data.revision;
+  drawnAlertsState = state;
+
+  drawCard(8, 42, 224, 225, true);
+  drawWrappedTextLimited(18, 52, 204, weatherAlertsStatus(), 2, COL_TEXT, COL_PANEL, 2);
+  if (state != NwsAlertState::Current) return;
+
+  for (size_t i = 0; i < data.shown; ++i) {
+    const auto &alert = data.alerts[i];
+    const int y = 76 + i * 56;
+    tft.drawFastHLine(18, y, 204, COL_STROKE);
+    const uint16_t color = alert.severity == "Extreme" || alert.severity == "Severe" ? COL_RED : COL_ACCENT;
+    const int font = tft.textWidth(alert.event.c_str(), lgfxFont(2)) <= 204 ? 2 : 1;
+    drawWrappedTextLimited(18, y + 5, 204, alert.event, font, color, COL_PANEL, 2);
+    drawWrappedTextLimited(18, y + 25, 204, alert.headline, 1, COL_TEXT, COL_PANEL, 2);
+  }
+  if (data.count > data.shown) {
+    tft.setTextColor(COL_DIM, COL_PANEL);
+    tft.drawString("Showing " + String(data.shown) + " of " + String(data.count), 18, 246, 1);
+  }
+}
+
+static void drawWeatherAlertsPage() {
+  tft.fillScreen(COL_BG);
+  drawTopBar("Weather alerts");
+#if DESKBUDDY_WEATHER_METRICS
+  drawActionButton(WEATHER_ALERTS_X, 4, WEATHER_ALERTS_W, 25, "Back", true);
+#endif
+  drawNavBar();
+  updateWeatherAlertsPage(true);
+  pageDirty = false;
+  lastDrawnPage = PAGE_WEATHER_ALERTS;
+}
+
+#if DESKBUDDY_WEATHER_METRICS
+static bool handleWeatherAlertsTouch(int x, int y) {
+  if (currentPage != PAGE_WEATHER && currentPage != PAGE_WEATHER_ALERTS) return false;
+  if (x < WEATHER_ALERTS_X || x >= WEATHER_ALERTS_X + WEATHER_ALERTS_W || y < 4 || y >= 29) return false;
+  currentPage = currentPage == PAGE_WEATHER ? PAGE_WEATHER_ALERTS : PAGE_WEATHER;
+  pageDirty = true;
+  return true;
+}
+#endif
+#endif
 
 void drawStatusPageFull() {
   tft.fillScreen(COL_BG);
   drawTopBar("Status");
+  drawActionButton(STATUS_SD_X, 4, STATUS_SD_W, 25, "SD Flash", true);
   drawNavBar();
 
-  drawCard(8, PAGE_ROW1_Y, 108, PAGE_WIDGET_H, true);
-  drawCard(124, PAGE_ROW1_Y, 108, PAGE_WIDGET_H, true);
-  drawCard(8, PAGE_ROW2_Y, 224, PAGE_WIDGET_H, true);
-  drawCard(8, PAGE_ROW3_Y, 108, PAGE_WIDGET_H, true);
-  drawCard(124, PAGE_ROW3_Y, 108, PAGE_WIDGET_H, true);
+  drawCard(8, STATUS_WIFI_Y, 108, 56, true);
+  drawCard(124, STATUS_WIFI_Y, 108, 56, true);
+  drawCard(8, STATUS_IP_Y, 224, 36, true);
+#if DESKBUDDY_BLUETOOTH
+  drawCard(8, STATUS_BLUETOOTH_Y, 224, 57, true);
+#endif
+  drawCard(8, STATUS_SYSTEM_Y, 108, STATUS_SYSTEM_H, true);
+  drawCard(124, STATUS_SYSTEM_Y, 108, STATUS_SYSTEM_H, true);
+
+  tft.setTextColor(COL_DIM, COL_PANEL);
+#if DESKBUDDY_BLUETOOTH
+  tft.drawString("Bluetooth", 18, STATUS_BLUETOOTH_Y + 6, 1);
+#endif
+  tft.drawString("IP address", 18, STATUS_IP_Y + 10, 2);
 
   pageDirty = false;
   lastDrawnPage = PAGE_STATUS;
@@ -2248,49 +2722,79 @@ void drawStatusPageFull() {
   lastIpText = "";
   lastUptimeText = "";
   lastNetworkToggleText = "";
+#if DESKBUDDY_BLUETOOTH
+  lastBluetoothStatus = nullptr;
+#endif
 }
 
 void updateStatusDynamic() {
   String w = wifiStatusText();
   if (w != lastWifiText) {
-    tft.fillRect(18, PAGE_ROW1_Y + 24, 88, 30, COL_PANEL);
+    tft.fillRect(18, STATUS_WIFI_Y + 26, 88, 27, COL_PANEL);
     tft.setTextColor(COL_DIM, COL_PANEL);
-    tft.drawString("WiFi", 18, PAGE_ROW1_Y + 8, 2);
+    tft.drawString("WiFi", 18, STATUS_WIFI_Y + 7, 2);
     tft.setTextColor(statusColor(), COL_PANEL);
-    tft.drawString(w, 18, PAGE_ROW1_Y + 32, 2);
+    tft.drawString(w, 18, STATUS_WIFI_Y + 28, 2);
     lastWifiText = w;
   }
 
   String s = signalText();
   if (s != lastSignalText) {
-    tft.fillRect(134, PAGE_ROW1_Y + 30, 88, 24, COL_PANEL);
+    tft.fillRect(134, STATUS_WIFI_Y + 25, 88, 28, COL_PANEL);
     tft.setTextColor(COL_DIM, COL_PANEL);
-    tft.drawString("Signal", 134, PAGE_ROW1_Y + 8, 2);
+    tft.drawString("Signal", 134, STATUS_WIFI_Y + 7, 2);
     tft.setTextColor(COL_TEXT, COL_PANEL);
-    tft.drawString(s, 134, PAGE_ROW1_Y + 30, 4);
+    tft.drawString(s, 134, STATUS_WIFI_Y + 25, 4);
     lastSignalText = s;
   }
 
   String ip = ipText();
   if (ip != lastIpText) {
-    tft.fillRect(18, PAGE_ROW2_Y + 30, 200, 18, COL_PANEL);
-    tft.setTextColor(COL_DIM, COL_PANEL);
-    tft.drawString("IP address", 18, PAGE_ROW2_Y + 8, 2);
+    tft.fillRect(96, STATUS_IP_Y + 9, 126, 18, COL_PANEL);
     tft.setTextColor(COL_TEXT, COL_PANEL);
-    tft.drawString(ip, 18, PAGE_ROW2_Y + 30, 2);
+    tft.drawString(ip, 96, STATUS_IP_Y + 10, 2);
     lastIpText = ip;
   }
 
-  String up = uptimeText();
-  String upCombined = up + "|" + lastSyncText();
-  if (upCombined != lastUptimeText) {
-    tft.fillRect(18, PAGE_ROW3_Y + 26, 88, 26, COL_PANEL);
-    tft.setTextColor(COL_DIM, COL_PANEL);
-    tft.drawString("Uptime", 18, PAGE_ROW3_Y + 10, 2);
+#if DESKBUDDY_BLUETOOTH
+  const char *bluetooth = bluetoothAudioStatus();
+  if (bluetooth != lastBluetoothStatus) {
+    const bool ready = bluetoothAudioReady();
+    tft.fillRect(18, STATUS_BLUETOOTH_Y + 15, 204, 18, COL_PANEL);
+    tft.setClipRect(18, STATUS_BLUETOOTH_Y + 15, 204, 18);
     tft.setTextColor(COL_TEXT, COL_PANEL);
-    tft.drawString(up, 18, PAGE_ROW3_Y + 26, 2);
+    tft.drawString(bluetoothSpeakerName.isEmpty() ? "No speaker configured" : bluetoothSpeakerName.c_str(),
+                   18, STATUS_BLUETOOTH_Y + 15, 2);
+    tft.clearClipRect();
+
+    tft.fillRect(18, STATUS_BLUETOOTH_Y + 36, 121, 13, COL_PANEL);
+    tft.setClipRect(18, STATUS_BLUETOOTH_Y + 36, 121, 13);
+    tft.setTextColor(ready ? COL_GREEN : COL_DIM, COL_PANEL);
+    tft.drawString(ready ? "Connected" : bluetooth, 18, STATUS_BLUETOOTH_Y + 38, 1);
+    tft.clearClipRect();
+    drawActionButton(STATUS_TEST_X, STATUS_TEST_Y, STATUS_TEST_W, STATUS_TEST_H,
+                     ready ? "Test tone" : "Reconnect", ready || canReconnectBluetoothAudio());
+    lastBluetoothStatus = bluetooth;
+  }
+#endif
+
+  String up = uptimeText();
+#if DESKBUDDY_WEATHER_METRICS
+  const String sync = lastSyncText();
+  String upCombined = up + "|" + sync;
+#else
+  const String &upCombined = up;
+#endif
+  if (upCombined != lastUptimeText) {
+    tft.fillRect(18, STATUS_SYSTEM_Y + 23, 88, 28, COL_PANEL);
     tft.setTextColor(COL_DIM, COL_PANEL);
-    tft.drawString(lastSyncText(), 18, PAGE_ROW3_Y + 42, 1);
+    tft.drawString("Uptime", 18, STATUS_SYSTEM_Y + 7, 2);
+    tft.setTextColor(COL_TEXT, COL_PANEL);
+    tft.drawString(up, 18, STATUS_SYSTEM_Y + 23, 2);
+    tft.setTextColor(COL_DIM, COL_PANEL);
+#if DESKBUDDY_WEATHER_METRICS
+    tft.drawString(sync, 18, STATUS_SYSTEM_Y + 39, 1);
+#endif
     lastUptimeText = upCombined;
   }
 
@@ -2300,13 +2804,13 @@ void updateStatusDynamic() {
     uint16_t btnFg = wifiEnabled ? TFT_BLACK : COL_TEXT;
     uint16_t btnStroke = wifiEnabled ? COL_ACCENT : COL_STROKE;
 
-    tft.fillRect(132, PAGE_ROW3_Y + 8, 92, 42, COL_PANEL);
+    tft.fillRect(132, STATUS_SYSTEM_Y + 7, 92, 43, COL_PANEL);
     tft.setTextColor(COL_DIM, COL_PANEL);
-    tft.drawString("Network", 134, PAGE_ROW3_Y + 10, 2);
-    tft.fillRoundRect(134, PAGE_ROW3_Y + 30, 88, 22, 8, btnBg);
-    tft.drawRoundRect(134, PAGE_ROW3_Y + 30, 88, 22, 8, btnStroke);
+    tft.drawString("Network", 134, STATUS_SYSTEM_Y + 7, 2);
+    tft.fillRoundRect(134, STATUS_SYSTEM_Y + 26, 88, 22, 8, btnBg);
+    tft.drawRoundRect(134, STATUS_SYSTEM_Y + 26, 88, 22, 8, btnStroke);
     tft.setTextColor(btnFg, btnBg);
-    tft.drawCentreString(networkLabel.c_str(), 178, PAGE_ROW3_Y + 32, 2);
+    tft.drawCentreString(networkLabel.c_str(), 178, STATUS_SYSTEM_Y + 29, 2);
     lastNetworkToggleText = networkLabel;
   }
 }
@@ -2314,6 +2818,7 @@ void updateStatusDynamic() {
 // =========================================================
 // HABIT PAGE
 // =========================================================
+#if DESKBUDDY_HABITS
 void drawHabitsPageFull() {
   tft.fillScreen(COL_BG);
   drawTopBar("Habits");
@@ -2434,49 +2939,53 @@ bool handleHabitsTouch(int x, int y) {
   }
   return false;
 }
+#endif
 
-void checkMidnightHabitReset() {
+void checkDailyResets() {
   time_t now = time(nullptr);
   if (now < NTP_MIN_EPOCH) return;
   struct tm t;
   localtime_r(&now, &t);
-  char today[9];
-  strftime(today, sizeof(today), "%Y%m%d", &t);
-  if (String(today) == habitLastDate) return;
+  char date[9];
+  strftime(date, sizeof(date), "%Y%m%d", &t);
+  String today = date;
 
-  // New day — update streaks and reset done flags
-  for (int i = 0; i < HABIT_COUNT; i++) {
-    if (!habitsEnabled[i]) continue;
-    bool wasDone = prefs.getBool(("hab" + String(i) + "d").c_str(), false);
-    if (wasDone) {
-      habitStreak[i]++;
-    } else {
-      habitStreak[i] = 0;
-    }
-    habitDone[i] = false;
-    prefs.putInt(("hab" + String(i) + "s").c_str(), habitStreak[i]);
-    prefs.putBool(("hab" + String(i) + "d").c_str(), false);
-  }
-
-  // Reset hydration if new day
-  if (hydrationDate != String(today)) {
+  bool refreshHome = hydrationDate != today;
+  if (refreshHome) {
     hydrationCount = 0;
-    hydrationDate  = String(today);
+    hydrationDate = today;
     prefs.putInt("hydCount", 0);
     prefs.putString("hydDate", hydrationDate);
     cacheHydration = "";
   }
 
-  habitLastDate = String(today);
-  prefs.putString("habDate", habitLastDate);
-  cacheHabitPage = "";
-  clearHomeSlotCaches();
-  pageDirty = true;
+#if DESKBUDDY_HABITS
+  if (habitLastDate != today) {
+    for (int i = 0; i < HABIT_COUNT; i++) {
+      if (!habitsEnabled[i]) continue;
+      String key = "hab" + String(i);
+      bool wasDone = prefs.getBool((key + "d").c_str(), false);
+      habitStreak[i] = wasDone ? habitStreak[i] + 1 : 0;
+      habitDone[i] = false;
+      prefs.putInt((key + "s").c_str(), habitStreak[i]);
+      prefs.putBool((key + "d").c_str(), false);
+    }
+    habitLastDate = today;
+    prefs.putString("habDate", habitLastDate);
+    cacheHabitPage = "";
+    refreshHome = true;
+  }
+#endif
+  if (refreshHome) {
+    clearHomeSlotCaches();
+    pageDirty = true;
+  }
 }
 
 // =========================================================
 // HA PAGE
 // =========================================================
+#if DESKBUDDY_HOME_ASSISTANT
 bool fetchHaSensor(int idx) {
   if (haUrl.length() == 0 || haToken.length() == 0) return false;
   if (haSensorEntity[idx].length() == 0) return false;
@@ -2683,6 +3192,7 @@ bool handleHaTouch(int x, int y) {
   }
   return false;
 }
+#endif
 
 // =========================================================
 // HYDRATION HOME WIDGET
@@ -2704,17 +3214,14 @@ void drawHydrationWidget(int x, int y, int w, int h, String& cache, bool force =
 
   String combined = String(hydrationCount) + "|" + String(COL_PANEL) + String(COL_ACCENT);
   if (!force && combined == cache) return;
-  cache = combined;
-
-  makeSpriteCard(sprSmall, w, h, false);
-  sprSmall.setTextDatum(TL_DATUM);
-  sprSmall.setTextColor(COL_DIM, COL_PANEL);
-  sprSmall.drawString("Water", 10, 8, 2);
+  beginHomeWidget(x, y, w, h, false);
+  tft.setTextColor(COL_DIM, COL_PANEL);
+  tft.drawString("Water", x + 10, y + 8, 2);
 
   String val = String(hydrationCount) + "/" + String(hydrationGoal);
   uint16_t col = hydrationCount >= hydrationGoal ? COL_GREEN : COL_TEXT;
-  sprSmall.setTextColor(col, COL_PANEL);
-  sprSmall.drawString(val, 10, 28, 4);
+  tft.setTextColor(col, COL_PANEL);
+  tft.drawString(val, x + 10, y + 28, 4);
 
   // Progress dots (cap at 12, smaller radius if > 8)
   int dotCount = min(hydrationGoal, 12);
@@ -2722,28 +3229,29 @@ void drawHydrationWidget(int x, int y, int w, int h, String& cache, bool force =
   int dotSpacing = hydrationGoal > 8 ? 9 : 12;
   for (int i = 0; i < dotCount; i++) {
     uint16_t dc = (i < hydrationCount) ? COL_ACCENT : COL_STROKE;
-    sprSmall.fillCircle(10 + i * dotSpacing, 60, dotR, dc);
+    tft.fillCircle(x + 10 + i * dotSpacing, y + 60, dotR, dc);
   }
-  pushSpriteAndDelete(sprSmall, x, y);
+  finishHomeWidget();
+  cache = combined;
 }
 
+#if DESKBUDDY_HABITS
 void drawHabitsWidget(int x, int y, int w, int h, String& cache, bool force = false) {
   int total = habitsActiveCount();
   int done  = habitsDoneCount();
   String combined = String(done) + "/" + String(total) + "|" + String(COL_ACCENT);
   if (!force && combined == cache) return;
+  beginHomeWidget(x, y, w, h, false);
+  tft.setTextColor(COL_DIM, COL_PANEL);
+  tft.drawString("Habits", x + 10, y + 8, 2);
+  tft.setTextColor(done == total && total > 0 ? COL_GREEN : COL_TEXT, COL_PANEL);
+  tft.drawString(String(done) + "/" + String(total), x + 10, y + 28, 4);
+  tft.setTextColor(COL_DIM, COL_PANEL);
+  tft.drawString(done == total && total > 0 ? "All done!" : "Tap for details", x + 10, y + 55, 1);
+  finishHomeWidget();
   cache = combined;
-
-  makeSpriteCard(sprSmall, w, h, false);
-  sprSmall.setTextDatum(TL_DATUM);
-  sprSmall.setTextColor(COL_DIM, COL_PANEL);
-  sprSmall.drawString("Habits", 10, 8, 2);
-  sprSmall.setTextColor(done == total && total > 0 ? COL_GREEN : COL_TEXT, COL_PANEL);
-  sprSmall.drawString(String(done) + "/" + String(total), 10, 28, 4);
-  sprSmall.setTextColor(COL_DIM, COL_PANEL);
-  sprSmall.drawString(done == total && total > 0 ? "All done!" : "Tap for details", 10, 55, 1);
-  pushSpriteAndDelete(sprSmall, x, y);
 }
+#endif
 
 void drawCountdownWidget(int x, int y, int w, int h, String& cache, bool force = false) {
   int days = 0;
@@ -2764,39 +3272,516 @@ void drawCountdownWidget(int x, int y, int w, int h, String& cache, bool force =
 
   String combined = String(days) + "|" + countdownLabel + "|" + String(COL_PANEL) + String(COL_ACCENT);
   if (!force && combined == cache) return;
-  cache = combined;
-
-  makeSpriteCard(sprSmall, w, h, false);
-  sprSmall.setTextDatum(TL_DATUM);
-  sprSmall.setTextColor(COL_DIM, COL_PANEL);
+  beginHomeWidget(x, y, w, h, false);
+  tft.setTextColor(COL_DIM, COL_PANEL);
   String lbl = countdownLabel.length() > 0 ? countdownLabel : "Event";
-  sprSmall.drawString(lbl.c_str(), 10, 8, 2);
+  tft.drawString(lbl.c_str(), x + 10, y + 8, 2);
 
   if (!hasDate) {
-    sprSmall.setTextColor(COL_TEXT, COL_PANEL);
-    sprSmall.drawString("Set date", 10, 24, 4);
-    sprSmall.setTextColor(COL_ACCENT, COL_PANEL);
-    sprSmall.drawString("in web UI", 10, 52, 1);
+    tft.setTextColor(COL_TEXT, COL_PANEL);
+    tft.drawString("Set date", x + 10, y + 24, 4);
+    tft.setTextColor(COL_ACCENT, COL_PANEL);
+    tft.drawString("in web UI", x + 10, y + 52, 1);
   } else if (days == 0) {
-    sprSmall.setTextColor(COL_GREEN, COL_PANEL);
-    sprSmall.drawString("TODAY!", 10, 26, 4);
+    tft.setTextColor(COL_GREEN, COL_PANEL);
+    tft.drawString("TODAY!", x + 10, y + 26, 4);
   } else {
-    sprSmall.setTextColor(COL_TEXT, COL_PANEL);
-    sprSmall.drawString(String(abs(days)), 10, 24, 4);
-    sprSmall.setTextColor(COL_ACCENT, COL_PANEL);
-    sprSmall.drawString(days > 0 ? "days away" : "days ago", 10, 52, 1);
+    tft.setTextColor(COL_TEXT, COL_PANEL);
+    tft.drawString(String(abs(days)), x + 10, y + 24, 4);
+    tft.setTextColor(COL_ACCENT, COL_PANEL);
+    tft.drawString(days > 0 ? "days away" : "days ago", x + 10, y + 52, 1);
   }
-  pushSpriteAndDelete(sprSmall, x, y);
+  finishHomeWidget();
+  cache = combined;
+}
+
+#if DESKBUDDY_SD_WAV
+static String audioFolder = "/";
+static String audioSelection;
+static String audioPageStatus;
+static bool audioPageNeedsDraw = true;
+static int audioScrollRows = 0;
+constexpr int AUDIO_ROW_Y = 70;
+constexpr int AUDIO_ROW_STEP = 26;
+constexpr int AUDIO_ROW_H = 24;
+constexpr int AUDIO_LIST_BOTTOM = AUDIO_ROW_Y + cydMusicPageSize * AUDIO_ROW_STEP;
+constexpr int AUDIO_PLAY_Y = 225;
+constexpr int AUDIO_BUTTON_H = 34;
+constexpr int AUDIO_CONTROL_X = 18;
+constexpr int AUDIO_CONTROL_W = 38;
+constexpr int AUDIO_CONTROL_STEP = 42;
+constexpr int AUDIO_VOLUME_Y = 46;
+constexpr int AUDIO_VOLUME_H = 22;
+constexpr int AUDIO_VOLUME_DOWN_X = 122;
+constexpr int AUDIO_VOLUME_UP_X = 198;
+constexpr int AUDIO_VOLUME_W = 26;
+constexpr int AUDIO_VOLUME_STEP = 10;
+
+enum class AudioControl { Back, Play, Pause, Stop, Skip };
+
+static bool isMusicBusy(CydMusicState state) {
+  return state == CydMusicState::StartingAudio || state == CydMusicState::Playing || state == CydMusicState::Paused ||
+      state == CydMusicState::Opening || state == CydMusicState::Stopping;
+}
+
+static void drawAudioControl(AudioControl control, bool enabled) {
+  const int x = AUDIO_CONTROL_X + static_cast<int>(control) * AUDIO_CONTROL_STEP;
+  const int cx = x + AUDIO_CONTROL_W / 2;
+  const int cy = AUDIO_PLAY_Y + AUDIO_BUTTON_H / 2;
+  const uint16_t color = enabled ? TFT_BLACK : COL_DIM;
+  tft.fillRoundRect(x, AUDIO_PLAY_Y, AUDIO_CONTROL_W, AUDIO_BUTTON_H, 6, enabled ? COL_ACCENT : COL_PANEL_ALT);
+  tft.drawRoundRect(x, AUDIO_PLAY_Y, AUDIO_CONTROL_W, AUDIO_BUTTON_H, 6, enabled ? COL_ACCENT : COL_STROKE);
+  switch (control) {
+    case AudioControl::Back:
+      tft.fillRect(cx - 2, cy - 2, 9, 4, color);
+      tft.fillTriangle(cx - 8, cy, cx, cy - 7, cx, cy + 7, color);
+      break;
+    case AudioControl::Play:
+      tft.fillTriangle(cx - 5, cy - 8, cx - 5, cy + 8, cx + 8, cy, color);
+      break;
+    case AudioControl::Pause:
+      tft.fillRect(cx - 6, cy - 7, 4, 14, color);
+      tft.fillRect(cx + 2, cy - 7, 4, 14, color);
+      break;
+    case AudioControl::Stop:
+      tft.fillRect(cx - 6, cy - 6, 13, 13, color);
+      break;
+    case AudioControl::Skip:
+      tft.fillTriangle(cx - 8, cy - 7, cx - 8, cy + 7, cx + 3, cy, color);
+      tft.fillRect(cx + 4, cy - 7, 3, 15, color);
+      break;
+  }
+}
+
+static void drawAudioVolume() {
+  const unsigned volume = bluetoothMusicVolume();
+  drawActionButton(AUDIO_VOLUME_DOWN_X, AUDIO_VOLUME_Y, AUDIO_VOLUME_W, AUDIO_VOLUME_H, "-", volume > 0);
+  drawActionButton(AUDIO_VOLUME_UP_X, AUDIO_VOLUME_Y, AUDIO_VOLUME_W, AUDIO_VOLUME_H, "+", volume < 100);
+  const int labelX = AUDIO_VOLUME_DOWN_X + AUDIO_VOLUME_W;
+  const int labelWidth = AUDIO_VOLUME_UP_X - labelX;
+  tft.fillRect(labelX, AUDIO_VOLUME_Y, labelWidth, AUDIO_VOLUME_H, COL_PANEL);
+  char label[5];
+  snprintf(label, sizeof(label), "%u%%", volume);
+  tft.setTextDatum(middle_center);
+  tft.setTextColor(COL_TEXT, COL_PANEL);
+  tft.drawString(label, labelX + labelWidth / 2, AUDIO_VOLUME_Y + AUDIO_VOLUME_H / 2, 2);
+  tft.setTextDatum(top_left);
+}
+
+static void openAudioFolder(String folder) {
+  if (!requestCydMusicPage(folder, 0)) return;
+  audioFolder = std::move(folder);
+  audioSelection = "";
+  audioScrollRows = 0;
+  audioPageNeedsDraw = true;
+}
+
+static void updateAudioScroll() {
+  const auto &list = cydMusicPage();
+  if (!audioScrollRows || list.loading) return;
+
+  const int step = audioScrollRows > 0 ? 1 : -1;
+  if (!list.available || (step > 0 && !list.hasMore) || (step < 0 && list.first == 0)) {
+    audioScrollRows = 0;
+    return;
+  }
+  const size_t first = step > 0 ? list.first + 1 : list.first - 1;
+  if (requestCydMusicPage(audioFolder, first)) {
+    audioScrollRows -= step;
+    audioPageNeedsDraw = true;
+  }
+}
+
+static void updateAudioDynamic() {
+  const auto state = cydMusicState();
+  const auto &list = cydMusicPage();
+  const bool active = state == CydMusicState::Playing || state == CydMusicState::Paused;
+  const bool ready = bluetoothAudioReady();
+  static bool lastReady = false;
+  static CydMusicState lastState = CydMusicState::Idle;
+  static bool lastLoading = false;
+  static uint32_t lastTrackCheck = 0;
+  const bool redraw = audioPageNeedsDraw || ready != lastReady || state != lastState || list.loading != lastLoading;
+  const uint32_t now = millis();
+  if (!redraw && (!active || now - lastTrackCheck < 250)) return;
+  lastTrackCheck = now;
+
+  String status = cydMusicStatusText(state);
+  if (active) {
+    status += " - ";
+    status += cydMusicCurrentTrack();
+  } else if (list.loading && !isMusicBusy(state)) {
+    status = "Reading SD card...";
+  } else if (!list.available && !isMusicBusy(state)) {
+    status = "SD folder unavailable";
+  } else if (list.count == 0 && state == CydMusicState::Idle) {
+    status = "No folders or playable files";
+  } else if (state == CydMusicState::Idle && !ready) {
+    status = "See Info for speaker status";
+  }
+  if (!redraw && status == audioPageStatus) return;
+  audioPageNeedsDraw = false;
+  audioPageStatus = std::move(status);
+  lastReady = ready;
+  lastState = state;
+  lastLoading = list.loading;
+
+  tft.fillRect(18, 48, 208, AUDIO_LIST_BOTTOM - 48, COL_PANEL);
+  tft.setTextColor(COL_DIM, COL_PANEL);
+  tft.setClipRect(18, 48, AUDIO_VOLUME_DOWN_X - 23, 20);
+  const char *folderName = audioFolder == "/" ? "SD card" : audioFolder.c_str() + audioFolder.lastIndexOf('/') + 1;
+  tft.drawString(folderName, 18, 49, 2);
+  tft.clearClipRect();
+  drawAudioVolume();
+  if (!list.loading) {
+    for (size_t row = 0; row < list.count; ++row) {
+      const int y = AUDIO_ROW_Y + row * AUDIO_ROW_STEP;
+      const bool folder = list.directories[row];
+      const bool selected = !folder && list.paths[row] == audioSelection;
+      const uint16_t background = selected ? COL_ACCENT : COL_PANEL;
+      tft.fillRoundRect(18, y, 199, AUDIO_ROW_H, 4, background);
+      if (!selected) tft.drawRoundRect(18, y, 199, AUDIO_ROW_H, 4, COL_STROKE);
+      if (folder) {
+        tft.fillRect(24, y + 8, 6, 3, COL_ACCENT);
+        tft.fillRoundRect(24, y + 10, 13, 8, 1, COL_ACCENT);
+      }
+      const int textX = folder ? 43 : 25;
+      const String &path = list.paths[row];
+      tft.setClipRect(textX, y + 2, 211 - textX, AUDIO_ROW_H - 4);
+      tft.setTextColor(selected ? TFT_BLACK : COL_TEXT, background);
+      tft.drawString(path.c_str() + path.lastIndexOf('/') + 1, textX, y + 4, 2);
+      tft.clearClipRect();
+    }
+    if (list.first > 0) tft.fillTriangle(219, AUDIO_ROW_Y + 8, 225, AUDIO_ROW_Y + 8, 222, AUDIO_ROW_Y + 3, COL_DIM);
+    if (list.hasMore) tft.fillTriangle(219, AUDIO_LIST_BOTTOM - 9, 225, AUDIO_LIST_BOTTOM - 9,
+                                      222, AUDIO_LIST_BOTTOM - 4, COL_DIM);
+  }
+
+  tft.fillRect(18, 202, 204, 19, COL_PANEL);
+  tft.setClipRect(18, 202, 204, 19);
+  tft.setTextColor(COL_DIM, COL_PANEL);
+  tft.drawString(audioPageStatus, 18, 207, 1);
+  tft.clearClipRect();
+
+  drawAudioControl(AudioControl::Back, audioFolder != "/" && !list.loading);
+  drawAudioControl(AudioControl::Play, ready && (state == CydMusicState::Paused ||
+                   (!isMusicBusy(state) && list.available && !list.loading && !audioSelection.isEmpty())));
+  drawAudioControl(AudioControl::Pause, state == CydMusicState::Playing);
+  drawAudioControl(AudioControl::Stop, isMusicBusy(state) && state != CydMusicState::Stopping);
+  drawAudioControl(AudioControl::Skip, active);
+}
+
+static void drawAudioPageFull() {
+  if (lastDrawnPage != PAGE_AUDIO) {
+    audioScrollRows = 0;
+    if (!cydMusicPage().loading) requestCydMusicPage(audioFolder, cydMusicPage().first);
+  }
+  tft.fillScreen(COL_BG);
+  drawTopBar("Audio");
+  drawNavBar();
+  drawCard(8, 42, 224, 225, true);
+  audioPageNeedsDraw = true;
+  pageDirty = false;
+  lastDrawnPage = PAGE_AUDIO;
+}
+
+static bool handleAudioListGesture(bool down, bool newContact, int x, int y) {
+  static bool tracking = false;
+  static bool dragged = false;
+  static int startX = 0;
+  static int startY = 0;
+  static int anchorY = 0;
+  if (currentPage != PAGE_AUDIO || sleepOff || (sleepDimmed && !manualDimMode) ||
+      timerDoneDialogOpen || eyeBreakActive || moveActive) {
+    tracking = false;
+    return false;
+  }
+  if (down && !tracking) {
+    if (!newContact || x < 18 || x >= 222 || y < AUDIO_ROW_Y || y >= AUDIO_LIST_BOTTOM) return false;
+    tracking = true;
+    dragged = false;
+    startX = x;
+    startY = anchorY = y;
+    audioScrollRows = 0;
+    lastInteractionMs = millis();
+    return true;
+  }
+  if (!tracking) return false;
+  if (down) {
+    dragged |= abs(y - startY) >= 12 || abs(x - startX) >= 12;
+    const int steps = (anchorY - y) / AUDIO_ROW_STEP;
+    if (steps) {
+      audioScrollRows = constrain(audioScrollRows + steps, -5, 5);
+      anchorY -= steps * AUDIO_ROW_STEP;
+    }
+    lastInteractionMs = millis();
+    return true;
+  }
+
+  tracking = false;
+  const auto &list = cydMusicPage();
+  const size_t row = (startY - AUDIO_ROW_Y) / AUDIO_ROW_STEP;
+  if (!dragged && !list.loading && row < list.count) {
+    if (list.directories[row]) {
+      openAudioFolder(list.paths[row]);
+    } else {
+      audioSelection = list.paths[row];
+      audioPageNeedsDraw = true;
+    }
+  }
+  return true;
+}
+
+static bool handleAudioTouch(int x, int y) {
+  if (currentPage != PAGE_AUDIO) return false;
+  if (y >= AUDIO_VOLUME_Y && y < AUDIO_VOLUME_Y + AUDIO_VOLUME_H) {
+    const bool lower = x >= AUDIO_VOLUME_DOWN_X && x < AUDIO_VOLUME_DOWN_X + AUDIO_VOLUME_W;
+    const bool raise = x >= AUDIO_VOLUME_UP_X && x < AUDIO_VOLUME_UP_X + AUDIO_VOLUME_W;
+    if (lower || raise) {
+      const int volume = bluetoothMusicVolume();
+      const int next = constrain(volume + (raise ? AUDIO_VOLUME_STEP : -AUDIO_VOLUME_STEP), 0, 100);
+      if (next != volume) {
+        setBluetoothMusicVolume(next);
+        prefs.putUChar("musicVolume", static_cast<uint8_t>(next));
+        drawAudioVolume();
+      }
+      return true;
+    }
+  }
+  if (x < AUDIO_CONTROL_X || y < AUDIO_PLAY_Y ||
+      y >= AUDIO_PLAY_Y + AUDIO_BUTTON_H) return false;
+  const int offset = x - AUDIO_CONTROL_X;
+  if (offset / AUDIO_CONTROL_STEP > static_cast<int>(AudioControl::Skip) ||
+      offset % AUDIO_CONTROL_STEP >= AUDIO_CONTROL_W) return false;
+
+  const auto state = cydMusicState();
+  const auto &list = cydMusicPage();
+  switch (static_cast<AudioControl>(offset / AUDIO_CONTROL_STEP)) {
+    case AudioControl::Back:
+      if (audioFolder != "/" && !list.loading) {
+        const int slash = audioFolder.lastIndexOf('/');
+        openAudioFolder(slash == 0 ? String("/") : audioFolder.substring(0, slash));
+      }
+      break;
+    case AudioControl::Play:
+      if (!bluetoothAudioReady()) break;
+      if (state == CydMusicState::Paused) pauseCydMusic(false);
+      else if (!isMusicBusy(state) && list.available && !list.loading && !audioSelection.isEmpty()) {
+        playCydMusic(audioSelection);
+      }
+      break;
+    case AudioControl::Pause:
+      pauseCydMusic(true);
+      break;
+    case AudioControl::Stop:
+      stopCydMusic();
+      break;
+    case AudioControl::Skip:
+      skipCydMusic();
+      break;
+  }
+  audioPageNeedsDraw = true;
+  return true;
+}
+#endif
+
+static bool isSdBusy() {
+#if DESKBUDDY_SD_WAV
+  return isMusicBusy(cydMusicState()) || cydMusicPage().loading;
+#else
+  return false;
+#endif
+}
+
+constexpr size_t FIRMWARE_ROWS = 3;
+constexpr int FIRMWARE_ROW_Y = 69;
+constexpr int FIRMWARE_ROW_STEP = 32;
+constexpr int FIRMWARE_ROW_H = 28;
+constexpr int FIRMWARE_NAV_Y = 169;
+constexpr int FIRMWARE_ACTION_Y = 229;
+String firmwarePaths[FIRMWARE_ROWS];
+size_t firmwareFirst = 0;
+size_t firmwareCount = 0;
+int firmwareSelected = -1;
+bool firmwareHasMore = false;
+bool firmwareConfirm = false;
+const char *firmwareMessage = "";
+
+static void scanFirmwarePage(size_t first) {
+  firmwareFirst = first;
+  firmwareCount = 0;
+  firmwareSelected = -1;
+  firmwareHasMore = false;
+  firmwareConfirm = false;
+  for (String &path : firmwarePaths) path = String();
+  if (isSdBusy()) {
+    firmwareMessage = "Stop SD audio, then rescan.";
+    return;
+  }
+
+  CydSpiLock card(CydSpiDevice::Sd);
+  File root;
+  if (mountCydSdCard(card)) root = SD.open("/");
+  if (!root || !root.isDirectory()) {
+    firmwareMessage = "SD card unavailable.";
+    return;
+  }
+
+  size_t index = 0;
+  for (;;) {
+    bool directory = false;
+    String path = root.getNextFileName(&directory);
+    if (path.isEmpty()) break;
+    if (directory || !isSdFirmwarePath(path) || index++ < first) continue;
+    if (firmwareCount == FIRMWARE_ROWS) {
+      firmwareHasMore = true;
+      break;
+    }
+    firmwarePaths[firmwareCount++] = std::move(path);
+  }
+  firmwareMessage = firmwareCount ? "Select a file to flash." : "No .bin files here.";
+}
+
+static void drawSdFirmwarePage() {
+  if (lastDrawnPage != PAGE_SD_FIRMWARE) scanFirmwarePage(0);
+  tft.fillScreen(COL_BG);
+  drawTopBar("SD Firmware");
+  drawNavBar();
+  drawCard(8, 42, 224, 225, true);
+  tft.setTextColor(COL_TEXT, COL_PANEL);
+  tft.drawString("Firmware on SD root", 18, 49, 2);
+  for (size_t row = 0; row < firmwareCount; ++row) {
+    const int y = FIRMWARE_ROW_Y + row * FIRMWARE_ROW_STEP;
+    const bool selected = firmwareSelected == static_cast<int>(row);
+    const uint16_t background = selected ? COL_ACCENT : COL_PANEL;
+    tft.fillRoundRect(18, y, 204, FIRMWARE_ROW_H, 4, background);
+    if (!selected) tft.drawRoundRect(18, y, 204, FIRMWARE_ROW_H, 4, COL_STROKE);
+    tft.setClipRect(25, y + 4, 190, FIRMWARE_ROW_H - 8);
+    tft.setTextColor(selected ? TFT_BLACK : COL_TEXT, background);
+    const char *name = firmwarePaths[row].c_str() + 1;
+    const bool useSmallFont = tft.textWidth(name, lgfxFont(2)) > 190;
+    tft.drawString(name, 25, y + (useSmallFont ? 10 : 6), useSmallFont ? 1 : 2);
+    tft.clearClipRect();
+  }
+  drawActionButton(18, FIRMWARE_NAV_Y, 97, 25, "Prev", !firmwareConfirm && firmwareFirst > 0);
+  drawActionButton(125, FIRMWARE_NAV_Y, 97, 25, "Next", !firmwareConfirm && firmwareHasMore);
+  drawWrappedTextLimited(18, 202, 204, firmwareMessage, 1, COL_DIM, COL_PANEL, 2);
+  drawActionButton(18, FIRMWARE_ACTION_Y, 97, 30, firmwareConfirm ? "Cancel" : "Rescan", true);
+  drawActionButton(125, FIRMWARE_ACTION_Y, 97, 30, firmwareConfirm ? "Confirm" : "Flash", firmwareSelected >= 0);
+  pageDirty = false;
+  lastDrawnPage = PAGE_SD_FIRMWARE;
+}
+
+static void showSdFirmwareProgress(SdFirmwareStage stage, unsigned percent) {
+  // The CYD panel displays these values inverted, as on the boot screen.
+  constexpr uint16_t background = TFT_WHITE;
+  constexpr uint16_t foreground = TFT_BLACK;
+  constexpr int barX = 22;
+  constexpr int barY = 175;
+  constexpr int barWidth = SCREEN_W - 2 * barX;
+  constexpr int barHeight = 18;
+
+  if (stage == SdFirmwareStage::Writing && percent == 0) {
+    Serial.println("SD firmware: writing flash");
+    wakeDisplay();
+    tft.fillScreen(background);
+    tft.setTextColor(foreground, background);
+    tft.drawCentreString("Flashing firmware", SCREEN_W / 2, 67, 4);
+    tft.drawCentreString("Writing to flash", SCREEN_W / 2, 108, 2);
+    tft.drawRect(barX, barY, barWidth, barHeight, foreground);
+    tft.drawCentreString("Keep power connected", SCREEN_W / 2, 215, 2);
+  }
+
+  if (stage == SdFirmwareStage::Writing) {
+    char label[6];
+    snprintf(label, sizeof(label), "%u%%", percent);
+    tft.fillRect(barX, 137, barWidth, 29, background);
+    tft.setTextColor(foreground, background);
+    tft.drawCentreString(label, SCREEN_W / 2, 137, 4);
+    const int filled = (barWidth - 4) * percent / 100;
+    if (filled > 0) tft.fillRect(barX + 2, barY + 2, filled, barHeight - 4, foreground);
+    return;
+  }
+
+  const char *status = stage == SdFirmwareStage::Verifying ? "Verifying..." : "Restarting...";
+  Serial.printf("SD firmware: %s\n", status);
+  tft.fillRect(barX, 104, barWidth, 22, background);
+  tft.setTextColor(foreground, background);
+  tft.drawCentreString(status, SCREEN_W / 2, 108, 2);
+}
+
+static bool handleSdFirmwareTouch(int x, int y) {
+  if (currentPage != PAGE_SD_FIRMWARE || x < 18 || x >= 222) return false;
+  if (y >= FIRMWARE_ACTION_Y && y < FIRMWARE_ACTION_Y + 30) {
+    if (x < 115) {
+      if (firmwareConfirm) {
+        firmwareConfirm = false;
+        firmwareMessage = "Select a file to flash.";
+      } else {
+        scanFirmwarePage(0);
+      }
+    } else if (x >= 125 && firmwareSelected >= 0) {
+      if (isSdBusy()) {
+        firmwareConfirm = false;
+        firmwareMessage = "Stop SD audio before flashing.";
+      } else if (!firmwareConfirm) {
+        firmwareConfirm = true;
+        firmwareMessage = "Install selected firmware and restart?";
+      } else {
+        const char *error = installSdFirmware(firmwarePaths[firmwareSelected], showSdFirmwareProgress);
+        if (!error) {
+          delay(500);
+          ESP.restart();
+        }
+        firmwareConfirm = false;
+        firmwareMessage = error;
+      }
+    }
+    pageDirty = true;
+    return true;
+  }
+  if (!firmwareConfirm && y >= FIRMWARE_NAV_Y && y < FIRMWARE_NAV_Y + 25) {
+    if (x < 115 && firmwareFirst > 0) scanFirmwarePage(firmwareFirst - FIRMWARE_ROWS);
+    if (x >= 125 && firmwareHasMore) scanFirmwarePage(firmwareFirst + FIRMWARE_ROWS);
+    pageDirty = true;
+    return true;
+  }
+  if (!firmwareConfirm && y >= FIRMWARE_ROW_Y && y < FIRMWARE_NAV_Y) {
+    const size_t offset = y - FIRMWARE_ROW_Y;
+    const size_t row = offset / FIRMWARE_ROW_STEP;
+    if (row < firmwareCount && offset % FIRMWARE_ROW_STEP < FIRMWARE_ROW_H) {
+      firmwareSelected = row;
+      firmwareMessage = "Ready to flash selected file.";
+      pageDirty = true;
+      return true;
+    }
+  }
+  return false;
 }
 
 void drawCurrentPageFull() {
   switch (currentPage) {
     case PAGE_HOME:    drawHomePageFull(); break;
+#if DESKBUDDY_WEATHER_METRICS
     case PAGE_WEATHER: drawWeatherPageFull(); break;
+#endif
+#if DESKBUDDY_NWS_ALERTS
+    case PAGE_WEATHER_ALERTS: drawWeatherAlertsPage(); break;
+#endif
+#if DESKBUDDY_NOTES
     case PAGE_NOTES:   drawNotesPageFull(); break;
+#endif
     case PAGE_STATUS:  drawStatusPageFull(); break;
+    case PAGE_SD_FIRMWARE: drawSdFirmwarePage(); break;
+#if DESKBUDDY_HABITS
     case PAGE_HABITS:  drawHabitsPageFull(); break;
+#endif
+#if DESKBUDDY_HOME_ASSISTANT
     case PAGE_HA:      drawHaPageFull(); break;
+#endif
+#if DESKBUDDY_SD_WAV
+    case PAGE_AUDIO:   drawAudioPageFull(); break;
+#endif
   }
 
   if (focusMenuOpen && currentPage == PAGE_HOME) drawFocusMenuOverlay(true);
@@ -2816,11 +3801,26 @@ void updateCurrentPageDynamic() {
 
   switch (currentPage) {
     case PAGE_HOME:    updateHomeDynamic(); break;
+#if DESKBUDDY_WEATHER_METRICS
     case PAGE_WEATHER: updateWeatherDynamic(); break;
+#endif
+#if DESKBUDDY_NWS_ALERTS
+    case PAGE_WEATHER_ALERTS: updateWeatherAlertsPage(); break;
+#endif
+#if DESKBUDDY_NOTES
     case PAGE_NOTES:   updateNotesDynamic(); break;
+#endif
     case PAGE_STATUS:  updateStatusDynamic(); break;
+    case PAGE_SD_FIRMWARE: break;
+#if DESKBUDDY_HABITS
     case PAGE_HABITS:  updateHabitsDynamic(); break;
+#endif
+#if DESKBUDDY_HOME_ASSISTANT
     case PAGE_HA:      updateHaDynamic(); break;
+#endif
+#if DESKBUDDY_SD_WAV
+    case PAGE_AUDIO:   updateAudioDynamic(); break;
+#endif
   }
 }
 
@@ -2919,11 +3919,22 @@ bool handleHomeTouch(int x, int y) {
       return true;
     }
 
+#if DESKBUDDY_NOTES
+    if (homeWidgetSlots[slot] == HOME_WIDGET_QUICK_NOTE) {
+      currentPage = PAGE_NOTES;
+      pageDirty = true;
+      return true;
+    }
+#endif
+
+#if DESKBUDDY_HABITS
     if (homeWidgetSlots[slot] == HOME_WIDGET_HABITS) {
       currentPage = PAGE_HABITS;
       pageDirty = true;
       return true;
     }
+#endif
+
   }
 
   return false;
@@ -2940,7 +3951,21 @@ bool handleTimerDoneDialogTouch(int x, int y) {
 bool handleStatusTouch(int x, int y) {
   if (currentPage != PAGE_STATUS) return false;
 
-  if (x >= 124 && x < 232 && y >= 198 && y < 268) {
+  if (x >= STATUS_SD_X && x < STATUS_SD_X + STATUS_SD_W && y >= 4 && y < 29) {
+    currentPage = PAGE_SD_FIRMWARE;
+    pageDirty = true;
+    return true;
+  }
+
+#if DESKBUDDY_BLUETOOTH
+  if (x >= STATUS_TEST_X && x < STATUS_TEST_X + STATUS_TEST_W &&
+      y >= STATUS_TEST_Y && y < STATUS_TEST_Y + STATUS_TEST_H) {
+    if (bluetoothAudioReady()) playBluetoothChime();
+    else reconnectBluetoothAudio();
+    return true;
+  }
+#endif
+  if (x >= 124 && x < 232 && y >= STATUS_SYSTEM_Y && y < STATUS_SYSTEM_Y + STATUS_SYSTEM_H) {
     setWifiEnabled(!wifiEnabled);
     return true;
   }
@@ -2958,19 +3983,104 @@ void handleNavTouch(int x, int y) {
   int idx = x / btnW;
   if (idx < 0 || idx >= NAV_COUNT) return;
 
-  Page newPage = NAV_PAGES[idx];
+  Page newPage = navTabs[idx].page;
   if (newPage != currentPage) {
     currentPage = newPage;
     pageDirty = true;
-    cacheHabitPage = "";
-    cacheHaPage = "";
+
   }
 }
 
 // =========================================================
 // WEB SERVER
 // =========================================================
+#if DESKBUDDY_BLUETOOTH
+static const char WEB_TABS_CSS[] =
+    ".tabs{display:flex;gap:8px;margin-bottom:16px}"
+    ".tabs a{color:#a9b7c9;padding:8px 14px;border:1px solid #334155;border-radius:10px;text-decoration:none}"
+    ".tabs a[aria-current=page]{color:#edf2f7;background:#172235;border-color:#5a7fa8}";
+
+template <typename Page>
+static void appendWebTabs(Page &page, bool audioTab) {
+  page += "<nav class='tabs' aria-label='DeskBuddy'><a href='/'";
+  if (!audioTab) page += " aria-current='page'";
+  page += ">Settings</a><a href='/audio'";
+  if (audioTab) page += " aria-current='page'";
+  page += ">Audio</a></nav>";
+}
+
+static void handleAudioPage() {
+  const String speaker = prefs.getString("btSpeaker", "");
+  String page;
+  page.reserve(2900);
+  page += "<!doctype html><html><head><meta charset='utf-8'>"
+          "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+          "<title>DeskBuddy Audio</title><style>"
+          ":root{color-scheme:dark}body{margin:0;background:#111827;color:#edf2f7;font:16px system-ui,sans-serif}"
+          "main{max-width:640px;margin:auto;padding:28px 16px}"
+          "section{padding:20px;border:1px solid #334155;border-radius:18px;background:#171b22}"
+          "h1{margin:0 0 12px}p{color:#a9b7c9;line-height:1.5}label{display:block;font-weight:600}"
+          "input{box-sizing:border-box;width:100%;margin:8px 0 14px;padding:10px;color:inherit;"
+          "background:#0b1220;border:1px solid #334155;border-radius:10px;font:inherit}"
+          "button{font:inherit;font-weight:700;padding:9px 14px;color:#001018;background:#38bdf8;"
+          "border:0;border-radius:10px;cursor:pointer}button:disabled{opacity:.45;cursor:default}";
+  page += WEB_TABS_CSS;
+  page += "</style></head><body><main>";
+  appendWebTabs(page, true);
+  page += "<section><h1>Bluetooth audio</h1><p>Play focus timer chimes through a Bluetooth speaker or headphones.</p>"
+          "<form action='/audio' method='post'><label for='speaker'>Bluetooth device name</label>"
+          "<input id='speaker' name='speaker' maxlength='248' value=\"";
+  page += htmlEscape(speaker);
+  page += "\" aria-describedby='pairing-help'>"
+          "<p id='pairing-help'>Put the speaker in pairing mode and enter its exact Bluetooth name. "
+          "Applying restarts DeskBuddy. Clear the name to turn Bluetooth off.</p>"
+          "<button type='submit'>Apply and restart</button></form>"
+          "<p>Connection status <strong id='audio-status' role='status'>";
+  page += bluetoothAudioStatus();
+  page += "</strong></p><form action='/audio/test' method='post'>"
+          "<button type='submit' id='test-chime'";
+  if (!bluetoothAudioReady()) page += " disabled";
+  page += ">Play test chime</button></form></section></main>"
+          "<script>const statusEl=document.getElementById('audio-status');"
+          "const testButton=document.getElementById('test-chime');"
+          "async function updateAudioStatus(){try{"
+          "const response=await fetch('/audio/status',{cache:'no-store'});"
+          "if(response.ok){const state=await response.json();"
+          "statusEl.textContent=state.status;testButton.disabled=!state.ready;}"
+          "}catch(error){testButton.disabled=true;statusEl.textContent='Device unavailable';}"
+          "setTimeout(updateAudioStatus,3000);}setTimeout(updateAudioStatus,3000);</script></body></html>";
+  server.send(200, "text/html; charset=utf-8", page);
+}
+
+static void handleSaveAudio() {
+  const String speaker = server.arg("speaker");
+  if (!server.hasArg("speaker") || speaker.length() > 248 ||
+      speaker.length() != strlen(speaker.c_str())) {
+    server.send(400, "text/plain", "Enter a Bluetooth device name of up to 248 bytes.");
+    return;
+  }
+  const String stored = prefs.getString("btSpeaker", "");
+  if (speaker != stored) {
+    const bool saved = speaker.isEmpty() ? prefs.remove("btSpeaker") :
+        prefs.putString("btSpeaker", speaker) == speaker.length();
+    if (!saved) {
+      server.send(500, "text/plain", "Could not save the Bluetooth device name.");
+      return;
+    }
+  }
+
+  server.sendHeader("Connection", "close");
+  server.send(200, "text/html; charset=utf-8",
+      "<!doctype html><meta charset='utf-8'><meta name='viewport' content='width=device-width'>"
+      "<title>Restarting DeskBuddy</title><p>DeskBuddy is restarting. "
+      "<a href='/audio'>Return to Audio</a> once it reconnects to WiFi.</p>");
+  delay(300);
+  ESP.restart();
+}
+#endif
+
 void handleRoot() {
+  const uint32_t freeHeapBytes = ESP.getFreeHeap();
   String accent = prefs.getString("accent", "cyan");
   String bg     = prefs.getString("bg", "slate");
   String txt    = prefs.getString("text", "standard");
@@ -2981,24 +4091,26 @@ void handleRoot() {
   bool flashMode = prefs.getBool("flashMode", false);
   String homeSlotKeys[HOME_SLOT_COUNT];
   for (int i = 0; i < HOME_SLOT_COUNT; i++) {
-    homeSlotKeys[i] = prefs.getString((String("homeSlot") + String(i)).c_str(), homeWidgetKey(homeWidgetSlots[i]));
+    homeSlotKeys[i] = homeWidgetKey(homeWidgetSlots[i]);
   }
 
-  String page;
-  page.reserve(32000);
+  SettingsPageResponse page;
 
   page += "<!doctype html><html><head>";
   page += "<meta charset='utf-8'>";
   page += "<meta name='viewport' content='width=device-width,initial-scale=1'>";
   page += "<title>Deskbuddy</title>";
   page += "<style>";
+#if DESKBUDDY_BLUETOOTH
+  page += WEB_TABS_CSS;
+#endif
   page += ":root{color-scheme:dark;}";
   page += "body{margin:0;background:linear-gradient(180deg,#0b1018 0%,#111827 100%);color:#edf2f7;font-family:system-ui,sans-serif;}";
   page += ".wrap{max-width:780px;margin:0 auto;padding:28px 16px 100px;}";
   page += ".hero{margin-bottom:18px;padding:18px 20px;border:1px solid #243244;border-radius:20px;background:linear-gradient(135deg,#111927 0%,#172235 100%);box-shadow:0 10px 30px rgba(0,0,0,.22);}";
   page += ".hero h1{font-size:30px;margin:0 0 8px 0;}";
   page += ".hero p{margin:0;color:#a9b7c9;font-size:14px;}";
-  page += ".ip{display:inline-block;margin-top:14px;padding:8px 12px;border-radius:999px;background:#0b1220;border:1px solid #334155;color:#dbe7f5;font-size:13px;}";
+  page += ".device-stat{display:inline-block;margin-top:14px;padding:8px 12px;border-radius:999px;background:#0b1220;border:1px solid #334155;color:#dbe7f5;font-size:13px;}";
   page += ".stack{display:grid;gap:14px;}";
   page += ".settings-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px;}";
   page += ".panel{background:#171b22;border:1px solid #2d3748;border-radius:18px;padding:18px;margin:0;}";
@@ -3014,9 +4126,18 @@ void handleRoot() {
   page += ".grid{display:grid;grid-template-columns:1fr 1fr;gap:14px;}";
   page += ".grid-3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:14px;}";
   page += ".label{display:block;font-size:13px;margin:0 0 8px 0;color:#a0aec0;font-weight:600;}";
-  page += "textarea,input,select{width:100%;border-radius:12px;border:1px solid #334155;background:#0b1220;color:#edf2f7;padding:12px;box-sizing:border-box;font:inherit;}";
+  page +=
+#if DESKBUDDY_NOTES
+      "textarea,"
+#endif
+      "input,select{width:100%;border-radius:12px;border:1px solid #334155;background:#0b1220;color:#edf2f7;padding:12px;box-sizing:border-box;font:inherit;}";
+#if DESKBUDDY_NOTES
   page += "textarea{min-height:170px;resize:vertical;}";
+#endif
   page += "button{margin-top:18px;background:#38bdf8;border:none;color:#001018;padding:13px 18px;border-radius:12px;font-weight:800;cursor:pointer;font:inherit;}";
+#if DESKBUDDY_NOTES
+  page += "button.note-clear{margin:0;padding:4px;min-width:32px;min-height:32px;background:transparent;color:#f87171;}";
+#endif
   page += ".save-bar{position:fixed;bottom:0;left:0;right:0;background:rgba(10,15,24,.97);backdrop-filter:blur(12px);border-top:1px solid #2d3748;padding:14px 16px;z-index:100;}";
   page += ".save-bar button{margin:0;width:100%;max-width:780px;display:block;margin-left:auto;margin-right:auto;padding:14px;font-size:15px;border-radius:14px;}";
   page += ".muted{font-size:13px;color:#94a3b8;line-height:1.45;}";
@@ -3062,11 +4183,16 @@ void handleRoot() {
   page += ".wdg-chip:hover{border-color:#38bdf8;box-shadow:0 0 0 1px #38bdf840;}";
   page += ".wdg-chip.wdg-dragging{opacity:.35;}";
   page += "</style></head><body><div class='wrap'>";
+#if DESKBUDDY_BLUETOOTH
+  appendWebTabs(page, false);
+#endif
   page += "<div class='hero'>";
   page += "<h1>Deskbuddy</h1>";
-  page += "<p>Shape Deskbuddy into your own desk companion with widgets, notes, colors, and smart daily tools.</p>";
+  page += "<p>Shape Deskbuddy into your own desk companion with widgets, colors, and smart daily tools.</p>";
   page += "<div style='display:flex;align-items:center;gap:12px;margin-top:14px;flex-wrap:wrap;'>";
-  page += "<div class='ip'>&#128246; " + WiFi.localIP().toString() + "</div>";
+  page += "<div class='device-stat'>&#128246; " + WiFi.localIP().toString() + "</div>";
+  page += "<div class='device-stat'>Free heap: " + String(freeHeapBytes / 1024.0, 1) + " KiB</div>";
+  page += "<a href='/sd'>SD Card</a>";
   page += "<a href='/update' title='Upload a .bin firmware file manually (backup flashing method)' style='font-size:12px;color:#5a7fa8;text-decoration:none;border:1px solid #2d3f58;border-radius:999px;padding:6px 12px;'>Update firmware &#8599;</a>";
   page += "</div></div>";
 
@@ -3086,35 +4212,59 @@ void handleRoot() {
   page += "<div class='wdg-clock'><div class='wdg-clock-time' id='preview-clock'>00:00</div><div class='wdg-clock-sub' id='preview-date'>&mdash;</div></div>";
   page += "<div class='wdg-grid'>";
   for (int i = 0; i < HOME_SLOT_COUNT; i++) {
-    HomeWidgetType slotType = homeWidgetFromKey(homeSlotKeys[i]);
+    HomeWidgetType slotType = homeWidgetSlots[i];
     String slotLabel = String(homeWidgetLabel(slotType));
+#if DESKBUDDY_HOME_ASSISTANT
     if (slotType >= HOME_WIDGET_HA1 && slotType <= HOME_WIDGET_HA4) {
       int hi = slotType - HOME_WIDGET_HA1;
       if (haSensorLabel[hi].length() > 0) slotLabel = haSensorLabel[hi];
     }
+#endif
+
     page += "<div class='wdg-slot filled' draggable='true' id='ws" + String(i) + "' data-slot='" + String(i) + "' data-key='" + homeSlotKeys[i] + "'>";
     page += htmlEscape(slotLabel);
     page += "</div>";
   }
   page += "</div>";
-  page += "<div class='wdg-nav'><div class='wdg-nav-dot active'></div><div class='wdg-nav-dot'></div><div class='wdg-nav-dot'></div><div class='wdg-nav-dot'></div><div class='wdg-nav-dot'></div></div>";
+  page += "<div class='wdg-nav'><div class='wdg-nav-dot active'></div>";
+  for (int i = 1; i < NAV_COUNT; i++) page += "<div class='wdg-nav-dot'></div>";
+  page += "</div>";
   page += "</div></div>";
   page += "<div class='wdg-palette'>";
   page += "<p class='wdg-palette-label'>Drag onto a slot &mdash; or drag slots to swap</p>";
   page += "<div class='wdg-chips'>";
   const HomeWidgetType wdgAllTypes[] = {
-    HOME_WIDGET_WEEK, HOME_WIDGET_TIMER, HOME_WIDGET_RAIN,
-    HOME_WIDGET_OUTDOOR, HOME_WIDGET_KP, HOME_WIDGET_UV,
-    HOME_WIDGET_WIND, HOME_WIDGET_SUN, HOME_WIDGET_HYDRATION, HOME_WIDGET_HABITS,
+    HOME_WIDGET_WEEK, HOME_WIDGET_TIMER,
+#if DESKBUDDY_FORECAST
+    HOME_WIDGET_RAIN, HOME_WIDGET_OUTDOOR, HOME_WIDGET_UV, HOME_WIDGET_WIND,
+#endif
+#if DESKBUDDY_KP_INDEX
+    HOME_WIDGET_KP,
+#endif
+#if DESKBUDDY_SUN_TIMES
+    HOME_WIDGET_SUN,
+#endif
+    HOME_WIDGET_HYDRATION,
+#if DESKBUDDY_HABITS
+    HOME_WIDGET_HABITS,
+#endif
+#if DESKBUDDY_HOME_ASSISTANT
     HOME_WIDGET_HA1, HOME_WIDGET_HA2, HOME_WIDGET_HA3, HOME_WIDGET_HA4,
-    HOME_WIDGET_COUNTDOWN
+#endif
+    HOME_WIDGET_COUNTDOWN,
+#if DESKBUDDY_NOTES
+    HOME_WIDGET_QUICK_NOTE,
+#endif
   };
   for (HomeWidgetType wt : wdgAllTypes) {
     String chipLabel = String(homeWidgetLabel(wt));
+#if DESKBUDDY_HOME_ASSISTANT
     if (wt >= HOME_WIDGET_HA1 && wt <= HOME_WIDGET_HA4) {
       int hi = wt - HOME_WIDGET_HA1;
       if (haSensorLabel[hi].length() > 0) chipLabel = haSensorLabel[hi];
     }
+#endif
+
     page += "<div class='wdg-chip' draggable='true' data-key='" + String(homeWidgetKey(wt)) + "'>" + htmlEscape(chipLabel) + "</div>";
   }
   page += "</div></div>";
@@ -3208,6 +4358,20 @@ void handleRoot() {
   page += "</select></div>";
   page += "</div>";
   page += "</div>";
+  page += "<div class='settings-block'><span class='settings-title'>Display</span><div class='settings-grid'>";
+  page += "<div><label class='label' for='screenRotation'>Screen orientation</label>"
+          "<select id='screenRotation' name='screenRotation'><option value='0'" +
+          String(screenRotated ? "" : " selected") + ">Default (0&deg;)</option><option value='180'" +
+          String(screenRotated ? " selected" : "") + ">Rotated (180&deg;)</option></select></div>";
+  page += "<div><label style='display:flex;align-items:center;gap:10px;margin-bottom:8px;'>"
+          "<input type='checkbox' name='ambientDim' value='1' style='width:auto'" +
+          String(ambientDimmingEnabled ? " checked" : "") + ">Dim automatically in the dark</label>"
+          "<label class='label' for='ambientLimit'>Light sensor threshold</label>"
+          "<input id='ambientLimit' name='ambientLimit' type='number' min='1' max='4095' value='" +
+          String(ambientDarkThreshold) + "'>"
+          "<div class='muted'>Current reading <output id='ambientLightReading'>" +
+          (ambientLightReading >= 0 ? String(ambientLightReading) : String("--")) +
+          "</output>. Higher readings mean darker surroundings.</div></div></div></div>";
   page += "<div class='settings-block'><span class='settings-title'>Timer</span><div class='settings-desc'>Choose the six quick timers shown in the popup menu.</div><div class='timer-slot-grid'>";
   for (int i = 0; i < 6; i++) {
     page += "<div class='timer-slot'><div class='timer-slot-head'>Slot " + String(i + 1) + "</div><div class='timer-slot-input'><input type='number' min='1' max='180' name='timer" + String(i) + "' value='" + String(timerPresetMin[i]) + "'><span class='timer-unit'>min</span></div></div>";
@@ -3256,18 +4420,28 @@ void handleRoot() {
 
   // Reminders — merged as settings-block
   page += "<div class='settings-block'><span class='settings-title'>Reminders</span>";
-  page += "<div class='settings-desc'>Periodic full-screen overlays. Eye break auto-dismisses after 20 s; movement reminder waits for a tap.</div>";
+  page += "<div class='settings-desc'>Reminders appear on the touchscreen. Tap a reminder to close it anytime.</div>";
   page += "<div class='settings-grid'>";
   page += "<div><span class='settings-title' style='font-size:13px;'>Eye break (20-20-20)</span>"
           "<label style='display:flex;align-items:center;gap:10px;color:#edf2f7;margin:8px 0;'>"
           "<input type='checkbox' name='eyeBreak' value='1'" + String(eyeBreakEnabled ? " checked" : "") + " style='width:auto;'>Enabled</label>"
           "<label class='label'>Interval (minutes)</label>"
-          "<input type='number' name='eyeBreakMin' min='5' max='120' value='" + String(eyeBreakIntervalMin) + "'></div>";
+          "<input type='number' name='eyeBreakMin' min='5' max='120' value='" + String(eyeBreakIntervalMin) + "'>"
+          "<label class='label' for='eyeBreakText'>Reminder text</label>"
+          "<input id='eyeBreakText' name='eyeBreakText' maxlength='" + String(reminderTextMax) + "' value='" + htmlEscape(eyeBreakText) + "'>"
+          "<label style='display:flex;align-items:center;gap:10px;margin:8px 0;'>"
+          "<input type='checkbox' name='eyeBreakClose' value='1'" + String(eyeBreakAutoClose ? " checked" : "") +
+          " style='width:auto;'>Auto-close after 20 seconds</label></div>";
   page += "<div><span class='settings-title' style='font-size:13px;'>Movement reminder</span>"
           "<label style='display:flex;align-items:center;gap:10px;color:#edf2f7;margin:8px 0;'>"
           "<input type='checkbox' name='moveRemind' value='1'" + String(moveEnabled ? " checked" : "") + " style='width:auto;'>Enabled</label>"
           "<label class='label'>Interval (minutes)</label>"
-          "<input type='number' name='moveMin' min='5' max='120' value='" + String(moveIntervalMin) + "'></div>";
+          "<input type='number' name='moveMin' min='5' max='120' value='" + String(moveIntervalMin) + "'>"
+          "<label class='label' for='moveText'>Reminder text</label>"
+          "<input id='moveText' name='moveText' maxlength='" + String(reminderTextMax) + "' value='" + htmlEscape(moveText) + "'>"
+          "<label style='display:flex;align-items:center;gap:10px;margin:8px 0;'>"
+          "<input type='checkbox' name='moveClose' value='1'" + String(moveAutoClose ? " checked" : "") +
+          " style='width:auto;'>Auto-close after 20 seconds</label></div>";
   page += "</div></div>";
 
   page += "<div class='settings-block'><span class='settings-title'>Hydration</span>";
@@ -3301,6 +4475,7 @@ void handleRoot() {
 
   page += "</div></div>";
 
+#if DESKBUDDY_HABITS
   // ── Habits panel ──────────────────────────────────────────
   page += "<div class='panel' data-panel='habits'>";
   page += "<button type='button' class='panel-toggle' aria-expanded='true'><h2>Habit Tracker</h2><span class='panel-chevron'>&#9662;</span></button>";
@@ -3319,7 +4494,9 @@ void handleRoot() {
     page += "</div>";
   }
   page += "</div></div></div>";
+#endif
 
+#if DESKBUDDY_HOME_ASSISTANT
   // ── Home Assistant panel ───────────────────────────────────
   page += "<div class='panel' data-panel='ha'>";
   page += "<button type='button' class='panel-toggle' aria-expanded='true'><h2>Home Assistant</h2><span class='panel-chevron'>&#9662;</span></button>";
@@ -3352,7 +4529,9 @@ void handleRoot() {
   }
   page += "</div></div>";
   page += "</div></div>";
+#endif
 
+#if DESKBUDDY_NOTES
   // ── Notes page content ────────────────────────────────────────────────────
   page += "<div class='panel collapsed' data-panel='notes'>";
   page += "<button type='button' class='panel-toggle' aria-expanded='false'><h2>Notes</h2><span class='panel-chevron'>&#9662;</span></button>";
@@ -3372,19 +4551,35 @@ void handleRoot() {
   page += "<p>Send a sticky note to the display. Also callable via: <code>curl http://" + WiFi.localIP().toString() + "/api/note -d '{\"msg\":\"text\"}'</code></p>";
   for (int i = 0; i < STICKY_COUNT; i++) {
     if (stickyNote[i].length() == 0) continue;
-    page += "<div style='display:flex;align-items:center;gap:8px;margin-bottom:6px;padding:8px 10px;background:#0b1220;border:1px solid #38bdf830;border-radius:8px;'>";
+    page += "<div class='note-row' style='display:flex;align-items:center;gap:8px;margin-bottom:6px;padding:8px 10px;background:#0b1220;border:1px solid #38bdf830;border-radius:8px;'>";
     page += "<span style='flex:1;font-size:13px;color:#edf2f7;'>" + htmlEscape(stickyNote[i]) + "</span>";
-    page += "<a href='/api/note/clear?id=" + String(i) + "' style='color:#f87171;font-size:11px;text-decoration:none;' onclick=\"fetch('/api/note/clear',{method:'POST',body:'{\\\"id\\\":"+String(i)+"}',headers:{'Content-Type':'application/json'}});this.closest('div').remove();return false;\">&#10005;</a>";
+    page += "<button type='button' class='note-clear' aria-label='Clear quick note' data-note-id='" + String(i) + "'>&#10005;</button>";
     page += "</div>";
   }
+  page += "<div id='quickNoteStatus' role='status'></div>";
   page += "<div style='display:flex;gap:8px;margin-top:8px;'>";
   page += "<input id='quickNoteInput' type='text' maxlength='80' placeholder='Type a note...' style='flex:1;'>";
   page += "<button type='button' onclick=\"var v=document.getElementById('quickNoteInput').value;if(v){fetch('/api/note',{method:'POST',body:JSON.stringify({msg:v}),headers:{'Content-Type':'application/json'}}).then(()=>{location.reload();});}\">Send</button>";
   page += "</div></div></div>";
+#endif
 
   page += "</div>"; // end .stack
   page += "<div class='save-bar'><button type='submit'>&#128190; Save to Deskbuddy</button></div>";
   page += "</form>";
+  page += "<script>(function(){var reading=document.getElementById('ambientLightReading');"
+          "async function updateReading(){if(!document.hidden){try{var response=await fetch('/api/status',{cache:'no-store'});"
+          "if(response.ok){var data=await response.json();reading.textContent=data.light_sensor_raw ?? '--';}}catch(error){}}"
+          "setTimeout(updateReading,4000);}setTimeout(updateReading,4000);})();</script>";
+#if DESKBUDDY_NOTES
+  page += "<script>document.querySelectorAll('.note-clear').forEach(function(button){"
+          "button.addEventListener('click',async function(){"
+          "var status=document.getElementById('quickNoteStatus');"
+          "button.disabled=true;status.textContent='';"
+          "try{var response=await fetch('/api/note/clear?id='+encodeURIComponent(button.dataset.noteId),{method:'POST'});"
+          "if(!response.ok)throw new Error();button.closest('.note-row').remove();}"
+          "catch(error){status.textContent='Could not clear the note. Try again.';button.disabled=false;}"
+          "});});</script>";
+#endif
   page += "<script>";
   page += "var colorNames={accent:{standard:'Standard',ice:'Ice',white:'White',cyan:'Cyan',mint:'Mint',green:'Green',blue:'Blue',purple:'Purple',pink:'Pink',orange:'Orange',amber:'Amber',red:'Red'},text:{standard:'Standard',ice:'Ice',white:'White',cyan:'Cyan',mint:'Mint',green:'Green',blue:'Blue',purple:'Purple',pink:'Pink',orange:'Orange',amber:'Amber',red:'Red'},bg:{slate:'Slate',deep:'Deep black',nordic:'Nordic blue',forest:'Forest',coffee:'Coffee',soft:'Soft dark',midnight:'Midnight',graphite:'Graphite',garnet:'Garnet',ochre:'Ochre'}};";
   page += "var panelStorageKey='deskbuddy-panel-state-v1';";
@@ -3459,12 +4654,29 @@ void handleRoot() {
   page += "updatePreviewClock();setInterval(updatePreviewClock,30000);";
   // Widget drag-and-drop
   page += "(function(){";
-  // Build wdgLabels including current HA sensor names
-  page += "var wdgLabels={week:'Week',timer:'Timer',rain:'Rain',outdoor:'Outdoor',kp:'KP Index',uv:'UV Index',wind:'Wind',sun:'Sun',hydration:'Hydration',habits:'Habits',countdown:'Countdown'";
+  page += "var wdgLabels={week:'Week',timer:'Timer',hydration:'Hydration',countdown:'Countdown'";
+#if DESKBUDDY_NOTES
+  page += ",quicknote:'Quick Note'";
+#endif
+#if DESKBUDDY_FORECAST
+  page += ",rain:'Rain',outdoor:'Outdoor',uv:'UV Index',wind:'Wind'";
+#endif
+#if DESKBUDDY_KP_INDEX
+  page += ",kp:'KP Index'";
+#endif
+#if DESKBUDDY_SUN_TIMES
+  page += ",sun:'Sun'";
+#endif
+#if DESKBUDDY_HOME_ASSISTANT
   for (int i = 0; i < HA_SENSOR_COUNT; i++) {
     String lbl = haSensorLabel[i].length() > 0 ? haSensorLabel[i] : ("HA Sensor " + String(i + 1));
     page += ",ha" + String(i + 1) + ":'" + lbl + "'";
   }
+#endif
+
+#if DESKBUDDY_HABITS
+  page += ",habits:'Habits'";
+#endif
   page += "};";
   page += "var dragKey=null,dragFrom=null;";
   page += "function setSlot(idx,key){";
@@ -3491,11 +4703,10 @@ void handleRoot() {
   page += "</script>";
   page += "</div></body></html>";
 
-  server.send(200, "text/html; charset=utf-8", page);
+  page.finish();
 }
 
 void handleSave() {
-  String newNotes  = server.hasArg("notes") ? server.arg("notes") : notesText;
   String newAccent = server.hasArg("accent") ? server.arg("accent") : "cyan";
   String newBg     = server.hasArg("bg") ? server.arg("bg") : "slate";
   String newText   = server.hasArg("text") ? server.arg("text") : "standard";
@@ -3504,22 +4715,21 @@ void handleSave() {
   String newTz     = server.hasArg("tz") ? server.arg("tz") : timezoneKey;
   String newLoc    = server.hasArg("locname") ? server.arg("locname") : locationName;
   String newNickname = server.hasArg("nickname") ? server.arg("nickname") : buddyNickname;
-  HomeWidgetType newHomeSlots[HOME_SLOT_COUNT];
   for (int i = 0; i < HOME_SLOT_COUNT; i++) {
     String key = String("homeSlot") + String(i);
-    String currentKey = homeWidgetKey(homeWidgetSlots[i]);
-    newHomeSlots[i] = homeWidgetFromKey(server.hasArg(key) ? server.arg(key) : currentKey);
+    HomeWidgetType type = homeWidgetFromKey(server.arg(key), homeWidgetSlots[i]);
+    if (type != homeWidgetSlots[i]) {
+      homeWidgetSlots[i] = type;
+      prefs.putString(key.c_str(), homeWidgetKey(type));
+    }
   }
 
   float newLat = server.hasArg("lat") ? server.arg("lat").toFloat() : LAT;
   float newLng = server.hasArg("lng") ? server.arg("lng").toFloat() : LNG;
 
-  newNotes.trim();
   newLoc.trim();
   newNickname.trim();
 
-  if (newNotes.length() == 0) newNotes = "No notes yet.";
-  if (newNotes.length() > 700) newNotes = newNotes.substring(0, 700);
   if (newLoc.length() == 0) newLoc = "Unknown";
   if (newNickname.length() > 24) newNickname = newNickname.substring(0, 24);
   if (newUnits != "metric" && newUnits != "imperial") newUnits = "metric";
@@ -3535,7 +4745,6 @@ void handleSave() {
     (fabsf(newLng - LNG) > 0.0001f) ||
     (newLoc != locationName);
 
-  notesText = newNotes;
   buddyNickname = newNickname;
   locationName = newLoc;
   LAT = newLat;
@@ -3544,9 +4753,6 @@ void handleSave() {
   regionFormatKey = newRegion;
   timezoneKey = newTz;
   flashModeEnabled = newFlashMode;
-  for (int i = 0; i < HOME_SLOT_COUNT; i++) {
-    homeWidgetSlots[i] = newHomeSlots[i];
-  }
 
   for (int i = 0; i < 6; i++) {
     String key = String("timer") + String(i);
@@ -3555,7 +4761,15 @@ void handleSave() {
     timerPresetMin[i] = sanitizeTimerMinutes(nextValue);
   }
 
+#if DESKBUDDY_NOTES
+  String newNotes = server.hasArg("notes") ? server.arg("notes") : notesText;
+  newNotes.trim();
+  if (newNotes.length() == 0) newNotes = "No notes yet.";
+  if (newNotes.length() > 700) newNotes = newNotes.substring(0, 700);
+  notesText = newNotes;
   prefs.putString("notes", notesText);
+  notesDirty = true;
+#endif
   prefs.putString("accent", newAccent);
   prefs.putString("bg", newBg);
   prefs.putString("text", newText);
@@ -3568,6 +4782,28 @@ void handleSave() {
   prefs.putFloat("lng", LNG);
   prefs.putInt("sleepMin", sleepIntervalMin);
   prefs.putBool("flashMode", flashModeEnabled);
+  const String rotation = server.arg("screenRotation");
+  if (rotation == "0" || rotation == "180") {
+    const bool rotated = rotation == "180";
+    if (rotated != screenRotated) {
+      screenRotated = rotated;
+      prefs.putBool("screenRotated", screenRotated);
+      applyDisplayRotation();
+    }
+  }
+  if (server.hasArg("ambientLimit")) {
+    const int threshold = constrain(server.arg("ambientLimit").toInt(), 1, LIGHT_SENSOR_MAX);
+    const bool enabled = server.hasArg("ambientDim");
+    if (threshold != ambientDarkThreshold || enabled != ambientDimmingEnabled) {
+      ambientDimmingEnabled = enabled;
+      ambientDarkThreshold = threshold;
+      ambientDark = enabled && ambientLightReading >= threshold;
+      ambientBrightOverride = false;
+      lightCrossings = 0;
+      prefs.putInt("ambientLimit", ambientDarkThreshold);
+      prefs.putBool("ambientDim", ambientDimmingEnabled);
+    }
+  }
 
   // Context clock
   tz2Key   = server.hasArg("tz2") ? server.arg("tz2") : "";
@@ -3587,7 +4823,23 @@ void handleSave() {
   prefs.putInt("eyeBreakMin", eyeBreakIntervalMin);
   prefs.putBool("moveRemind", moveEnabled);
   prefs.putInt("moveMin", moveIntervalMin);
+  if (server.hasArg("eyeBreakText")) {
+    eyeBreakText = sanitizeReminderText(server.arg("eyeBreakText"), defaultEyeBreakText);
+    eyeBreakAutoClose = server.hasArg("eyeBreakClose");
+    prefs.putString("eyeBreakText", eyeBreakText);
+    prefs.putBool("eyeBreakClose", eyeBreakAutoClose);
+  }
+  if (server.hasArg("moveText")) {
+    moveText = sanitizeReminderText(server.arg("moveText"), defaultMoveText);
+    moveAutoClose = server.hasArg("moveClose");
+    prefs.putString("moveText", moveText);
+    prefs.putBool("moveClose", moveAutoClose);
+  }
+  displayedReminderSeconds = REMINDER_REDRAW;
+  if (eyeBreakActive && !eyeBreakEnabled) dismissReminder(eyeBreakActive, lastEyeBreakMs);
+  if (moveActive && !moveEnabled) dismissReminder(moveActive, lastMoveMs);
 
+#if DESKBUDDY_HABITS
   // Habits
   ambientColorEnabled = server.hasArg("ambColor");
   prefs.putBool("ambColor", ambientColorEnabled);
@@ -3602,7 +4854,9 @@ void handleSave() {
     prefs.putString((k+"n").c_str(), habitName[i]);
   }
   cacheHabitPage = "";
+#endif
 
+#if DESKBUDDY_HOME_ASSISTANT
   // Home Assistant
   if (server.hasArg("haUrl"))   { haUrl   = server.arg("haUrl");   haUrl.trim();   prefs.putString("haUrl", haUrl); }
   if (server.hasArg("haToken")) { haToken = server.arg("haToken"); haToken.trim(); prefs.putString("haToken", haToken); }
@@ -3617,6 +4871,7 @@ void handleSave() {
   }
   lastHaFetch = 0;  // force HA refresh after config change
   cacheHaPage = "";
+#endif
 
   // Hydration goal
   if (server.hasArg("hydGoal")) {
@@ -3640,10 +4895,6 @@ void handleSave() {
   if (server.hasArg("pomBreak")) { pomBreakMin      = constrain(server.arg("pomBreak").toInt(), 1, 30); prefs.putInt("pomBreak", pomBreakMin); }
   if (server.hasArg("pomLong"))  { pomLongBreakMin  = constrain(server.arg("pomLong").toInt(),  5, 60); prefs.putInt("pomLong",  pomLongBreakMin); }
 
-  for (int i = 0; i < HOME_SLOT_COUNT; i++) {
-    String key = String("homeSlot") + String(i);
-    prefs.putString(key.c_str(), homeWidgetKey(homeWidgetSlots[i]));
-  }
   for (int i = 0; i < 6; i++) {
     String key = String("timer") + String(i);
     prefs.putInt(key.c_str(), timerPresetMin[i]);
@@ -3652,9 +4903,8 @@ void handleSave() {
   applyThemeByKey(newAccent, newBg);
   applyTextColorByKey(newText);
   applyDeviceTimezoneByKey(timezoneKey);
-  if (!sleepDimmed && !sleepOff) setBacklight(BL_FULL);
+  if (!timerDoneDialogOpen) applyDisplayBacklight();
 
-  notesDirty = true;
   pageDirty = true;
   dataDirty = true;
 
@@ -3666,14 +4916,9 @@ void handleSave() {
     cacheHomeSlots[i] = "";
   }
 
-  lastTempText = "";
-  lastRainText = "";
-  lastKpText = "";
-  lastKpLevelText = "";
-  lastWindText = "";
-  lastWindDirText = "";
-  lastNextSunLabel = "";
-  lastNextSunTime = "";
+#if DESKBUDDY_WEATHER_METRICS
+  clearWeatherDisplayCache();
+#endif
   lastUptimeText = "";
 
   if (locationChanged) resetDataCaches();
@@ -3682,6 +4927,7 @@ void handleSave() {
   server.send(303);
 }
 
+#if DESKBUDDY_NOTES
 // ── Sticky Notes API ─────────────────────────────────────────
 void handleApiNote() {
   if (server.method() == HTTP_POST) {
@@ -3733,8 +4979,13 @@ void handleApiNote() {
 }
 
 void handleApiNoteClear() {
-  int idx = server.hasArg("id") ? server.arg("id").toInt() : -1;
-  if (idx >= 0 && idx < STICKY_COUNT) {
+  if (server.hasArg("id")) {
+    const String id = server.arg("id");
+    const int idx = id.toInt();
+    if (idx < 0 || idx >= STICKY_COUNT || id != String(idx)) {
+      server.send(400, "application/json", "{\"error\":\"invalid note id\"}");
+      return;
+    }
     stickyNote[idx] = "";
     prefs.putString(("sticky"+String(idx)).c_str(), "");
   } else {
@@ -3743,15 +4994,42 @@ void handleApiNoteClear() {
   stickyDirty = true;
   server.send(200, "application/json", "{\"ok\":true}");
 }
+#endif
 
 void handleApiStatus() {
+  const uint32_t freeHeap = ESP.getFreeHeap();
+  const uint32_t minFreeHeap = ESP.getMinFreeHeap();
+  const uint32_t largestHeapBlock = ESP.getMaxAllocHeap();
   String json = "{";
   json += "\"uptime\":" + String(millis()/1000);
   json += ",\"ip\":\"" + WiFi.localIP().toString() + "\"";
   json += ",\"wifi\":\"" + wifiStatusText() + "\"";
+#if DESKBUDDY_HABITS
   json += ",\"habits_done\":" + String(habitsDoneCount());
   json += ",\"habits_total\":" + String(habitsActiveCount());
+#endif
+
   json += ",\"hydration\":" + String(hydrationCount);
+  json += ",\"free_heap_bytes\":" + String(freeHeap);
+  json += ",\"min_free_heap_bytes\":" + String(minFreeHeap);
+  json += ",\"largest_heap_block_bytes\":" + String(largestHeapBlock);
+#if DESKBUDDY_FORECAST
+  json += ",\"weather_ready\":";
+  json += isnan(tempC) ? "false" : "true";
+  const RainForecast *rain = currentRainForecast();
+  json += ",\"rain_chance_percent\":" + (rain && rain->chance >= 0 ? String(rain->chance) : String("null"));
+#endif
+#if DESKBUDDY_NWS_ALERTS
+  json += ",\"weather_alerts_status\":\"" + String(weatherAlertsStatus()) + "\"";
+  json += ",\"weather_alerts_count\":" +
+          (nwsAlertState() == NwsAlertState::Current ? String(nwsAlerts().count) : String("null"));
+#endif
+  json += ",\"light_sensor_raw\":" + (ambientLightReading < 0 ? String("null") : String(ambientLightReading));
+  json += ",\"ambient_dimming\":";
+  json += ambientDimmingEnabled ? "true" : "false";
+  json += ",\"ambient_threshold\":" + String(ambientDarkThreshold);
+  json += ",\"screen_rotation\":" + String(screenRotated ? 180 : 0);
+  json += ",\"backlight_state\":\"" + String(sleepOff ? "off" : isBacklightDimmed() ? "dim" : "bright") + "\"";
   json += "}";
   server.send(200, "application/json", json);
 }
@@ -3790,11 +5068,34 @@ void handleOtaPage() {
 void setupWebServer() {
   server.on("/", HTTP_GET, handleRoot);
   server.on("/save", HTTP_POST, handleSave);
+#if DESKBUDDY_BLUETOOTH
+  server.on("/audio", HTTP_GET, handleAudioPage);
+  server.on("/audio", HTTP_POST, handleSaveAudio);
+  server.on("/audio/status", HTTP_GET, []() {
+    String json = String("{\"status\":\"") + bluetoothAudioStatus() +
+        "\",\"ready\":" + (bluetoothAudioReady() ? "true" : "false");
+#if DESKBUDDY_SD_WAV
+    json += ",\"music\":\"" + String(cydMusicStatusText(cydMusicState())) + "\"";
+#endif
+    json += "}";
+    server.send(200, "application/json", json);
+  });
+  server.on("/audio/test", HTTP_POST, []() {
+    if (!playBluetoothChime()) {
+      server.send(409, "text/plain", "Bluetooth audio is not ready.");
+      return;
+    }
+    server.sendHeader("Location", "/audio");
+    server.send(303);
+  });
+#endif
+#if DESKBUDDY_NOTES
   // Sticky notes API — callable from any device on the LAN
   server.on("/api/note",  HTTP_POST, handleApiNote);
   server.on("/api/note",  HTTP_GET,  handleApiNote);
   server.on("/api/note/clear", HTTP_POST, handleApiNoteClear);
   // Status JSON API
+#endif
   server.on("/api/status", HTTP_GET, handleApiStatus);
   server.on("/api/hydration/reset", HTTP_POST, handleApiHydrationReset);
 
@@ -3818,12 +5119,86 @@ void setupWebServer() {
     }
   );
 
+  setupSdWeb(server, isSdBusy, showSdFirmwareProgress);
   server.begin();
 }
 
 // =========================================================
 // SETUP / LOOP
 // =========================================================
+static bool readSdWiFiConfig(File &file) {
+  char contents[1025];
+  const size_t size = file.size();
+  if (size == 0 || size >= sizeof(contents) || file.readBytes(contents, size) != size ||
+      memchr(contents, '\0', size)) return false;
+  contents[size] = '\0';
+
+  // Skip the optional UTF-8 BOM written by some text editors.
+  char *start = contents;
+  if (size >= 3 && memcmp(start, "\xEF\xBB\xBF", 3) == 0) start += 3;
+
+  String ssid;
+  String password;
+  bool inWifiSection = false;
+  bool hasPassword = false;
+  char *next = nullptr;
+  for (char *raw = strtok_r(start, "\n", &next); raw; raw = strtok_r(nullptr, "\n", &next)) {
+    String line(raw);
+    line.trim();
+    if (line.isEmpty() || line.startsWith("#") || line.startsWith(";")) continue;
+    if (line.startsWith("[")) {
+      inWifiSection = line.equalsIgnoreCase("[wifi]");
+      continue;
+    }
+
+    const int separator = line.indexOf('=');
+    if (!inWifiSection || separator < 0) continue;
+    String key = line.substring(0, separator);
+    String value = line.substring(separator + 1);
+    key.trim();
+    value.trim();
+    if (value.length() >= 2 && value.startsWith("\"") && value.endsWith("\"")) {
+      value = value.substring(1, value.length() - 1);
+    }
+    if (key.equalsIgnoreCase("ssid")) ssid = value;
+    if (key.equalsIgnoreCase("password")) {
+      password = value;
+      hasPassword = true;
+    }
+  }
+
+  const size_t length = password.length();
+  const bool validPassword = length == 0 || (length >= 8 && length <= 63) ||
+      (length == 64 && strspn(password.c_str(), "0123456789abcdefABCDEF") == length);
+  if (ssid.isEmpty() || ssid.length() > 32 || !hasPassword || !validPassword) return false;
+
+  sdWifiSsid = ssid;
+  sdWifiPassword = password;
+  return true;
+}
+
+static void loadSdWiFiConfig() {
+  CydSpiLock card(CydSpiDevice::Sd);
+  if (mountCydSdCard(card)) {
+    File file = SD.open("/deskbuddy.ini", FILE_READ);
+    if (file && !file.isDirectory() && readSdWiFiConfig(file)) {
+      WiFi.persistent(false);
+      Serial.println("WiFi: using /deskbuddy.ini on SD card");
+    } else {
+      Serial.println("WiFi: /deskbuddy.ini missing or invalid; using compiled settings");
+    }
+    file.close();
+#if DESKBUDDY_SD_WAV
+    // Keep the card mounted for audio so playback can reuse the boot allocation.
+    if (bluetoothSpeakerName.isEmpty()) SD.end();
+#else
+    SD.end();
+#endif
+  } else {
+    Serial.println("WiFi: SD card unavailable; using compiled settings");
+  }
+}
+
 void waitForNtpTime() {
   time_t now = time(nullptr);
   unsigned long t0 = millis();
@@ -3832,6 +5207,23 @@ void waitForNtpTime() {
     now = time(nullptr);
   }
 }
+
+#ifdef DESKBUDDY_WIFI_TASK_CORE
+extern "C" esp_err_t __real_esp_wifi_init(const wifi_init_config_t *config);
+
+extern "C" esp_err_t __wrap_esp_wifi_init(const wifi_init_config_t *config) {
+  // Preserve Arduino's Wi-Fi initialization and buffer settings.
+  wifi_init_config_t updated = *config;
+  updated.wifi_task_core_id = DESKBUDDY_WIFI_TASK_CORE;
+  const esp_err_t result = __real_esp_wifi_init(&updated);
+  if (result == ESP_OK) {
+    if (TaskHandle_t driver = xTaskGetHandle("wifi")) {
+      Serial.printf("WiFi: driver task pinned to core %d\n", static_cast<int>(xTaskGetAffinity(driver)));
+    }
+  }
+  return result;
+}
+#endif
 
 void beginWiFiConnect() {
   if (!wifiEnabled) {
@@ -3842,8 +5234,17 @@ void beginWiFiConnect() {
   }
 
   WiFi.mode(WIFI_STA);
+#if DESKBUDDY_BLUETOOTH
+  // The ESP32 requires Wi-Fi modem sleep when Wi-Fi and Bluetooth coexist.
+  WiFi.setSleep(!bluetoothSpeakerName.isEmpty());
+#else
   WiFi.setSleep(false);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
+#endif
+  if (sdWifiSsid.isEmpty()) {
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
+  } else {
+    WiFi.begin(sdWifiSsid.c_str(), sdWifiPassword.c_str());
+  }
   wifiConnectInProgress = true;
   wifiConnectStartedMs = millis();
 }
@@ -3865,9 +5266,9 @@ void updateWiFiConnectionState() {
   wl_status_t status = WiFi.status();
   if (status == WL_CONNECTED) {
     wifiConnectInProgress = false;
-    ensureSunTimesForToday();
-    ensureWeather();
-    ensureKpIndex();
+#if DESKBUDDY_WEATHER_METRICS
+    updateWeatherMetrics();
+#endif
     dataDirty = true;
     pageDirty = true;
     return;
@@ -3902,22 +5303,37 @@ void setup() {
   digitalWrite(27, HIGH);
 
   loadStoredSettings();
+#if DESKBUDDY_BLUETOOTH
+  bluetoothSpeakerName = prefs.getString("btSpeaker", "");
+#endif
+#if DESKBUDDY_SD_WAV
+  setBluetoothMusicVolume(prefs.getUChar("musicVolume", 100));
+#endif
   lastInteractionMs = millis();
 
   tft.init();
-  tft.setRotation(ROT);
+  applyDisplayRotation();
+  analogReadResolution(12);
+  analogSetPinAttenuation(LIGHT_SENSOR_PIN, ADC_6db);
   tft.invertDisplay(INV);
   tft.setSwapBytes(true);
 
-  tft.fillScreen(TFT_BLACK);
-  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  // The CYD's RGB565 theme palette uses inverted colors on this panel.
+  constexpr uint16_t bootBackground = TFT_WHITE;
+  constexpr uint16_t bootForeground = TFT_BLACK;
+  tft.fillScreen(bootBackground);
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(bootForeground, bootBackground);
   tft.drawString("Booting Deskbuddy...", 10, 10, 2);
 
-  touchSPI.begin(T_SCK, T_MISO, T_MOSI);
+  loadSdWiFiConfig();
   pinMode(TOUCH_CS, OUTPUT);
   digitalWrite(TOUCH_CS, HIGH);
-  ts.begin(touchSPI);
-  ts.setRotation(2);  // physical display orientation is effective rotation 2 (offset_rotation=2 + ROT=0)
+  {
+    CydSpiLock touch(CydSpiDevice::Touch);
+    ts.begin(touch.bus());
+  }
+  ts.setRotation(2);  // Keep the raw calibration fixed and rotate calibrated pixels in readTouchXY().
 
   tft.drawString("Connecting WiFi...", 10, 34, 2);
   connectWiFi(true);
@@ -3927,14 +5343,35 @@ void setup() {
                "pool.ntp.org", "time.google.com", "time.cloudflare.com");
   waitForNtpTime();
 
-  ensureSunTimesForToday();
-  ensureWeather();
-  ensureKpIndex();
+#if DESKBUDDY_WEATHER_METRICS
+  updateWeatherMetrics();
+#endif
+
+#if DESKBUDDY_BLUETOOTH
+  const bool hasSpeaker = !bluetoothSpeakerName.isEmpty();
+  uint32_t speakerMessageMs = 0;
+  if (hasSpeaker) {
+    drawWrappedTextLimited(10, 82, SCREEN_W - 20, "Connecting to " + bluetoothSpeakerName + "...",
+                           2, bootForeground, bootBackground, 4);
+    speakerMessageMs = millis();
+  }
+  startBluetoothAudio(bluetoothSpeakerName.c_str());
+#endif
   setupWebServer();
+
+#if DESKBUDDY_BLUETOOTH
+  constexpr uint32_t speakerMessageDurationMs = 1200;
+  if (hasSpeaker) {
+    const uint32_t elapsed = millis() - speakerMessageMs;
+    if (elapsed < speakerMessageDurationMs) delay(speakerMessageDurationMs - elapsed);
+  }
+#endif
 
   pageDirty = true;
   dataDirty = true;
+#if DESKBUDDY_NOTES
   notesDirty = true;
+#endif
 
   drawCurrentPageFull();
   updateCurrentPageDynamic();
@@ -3947,11 +5384,21 @@ void setup() {
 }
 
 void loop() {
+#if DESKBUDDY_BLUETOOTH
+  updateBluetoothAudio();
+#endif
+#if DESKBUDDY_SD_WAV
+  if (currentPage == PAGE_AUDIO) updateAudioScroll();
+  updateCydMusicPage();
+#endif
+
   server.handleClient();
+  cleanUpSdUpload();
   updateWiFiConnectionState();
   updateFocusTimerState();
   updateTimerDoneDialogState();
   handleAutoSleep();
+  updateAmbientLight();
 
   int tx = 0, ty = 0;
   if (touchNewPress(tx, ty)) {
@@ -3974,18 +5421,12 @@ void loop() {
     }
 
     if (eyeBreakActive) {
-      eyeBreakActive = false;
-      cacheEyeBreak = "";
-      lastEyeBreakMs = millis();
-      pageDirty = true;
+      dismissReminder(eyeBreakActive, lastEyeBreakMs);
       return;
     }
 
     if (moveActive) {
-      moveActive = false;
-      cacheMove = "";
-      lastMoveMs = millis();
-      pageDirty = true;
+      dismissReminder(moveActive, lastMoveMs);
       return;
     }
 
@@ -4000,49 +5441,66 @@ void loop() {
       if (sleepDimmed && !manualDimMode) {
         wakeDisplay();
       } else {
-        if (!handleHomeTouch(tx, ty) && !handleStatusTouch(tx, ty) &&
-            !handleHabitsTouch(tx, ty) && !handleHaTouch(tx, ty)) {
+        if (!handleHomeTouch(tx, ty) && !handleStatusTouch(tx, ty) && !handleSdFirmwareTouch(tx, ty)
+#if DESKBUDDY_NWS_ALERTS && DESKBUDDY_WEATHER_METRICS
+            && !handleWeatherAlertsTouch(tx, ty)
+#endif
+#if DESKBUDDY_HABITS
+            && !handleHabitsTouch(tx, ty)
+#endif
+#if DESKBUDDY_HOME_ASSISTANT
+            && !handleHaTouch(tx, ty)
+#endif
+#if DESKBUDDY_SD_WAV
+            && !handleAudioTouch(tx, ty)
+#endif
+        ) {
           handleNavTouch(tx, ty);
         }
       }
     }
   }
 
-  if (millis() - lastDataTick >= DATA_TICK_MS) {
+  const bool reminderCountingDown = (eyeBreakActive && eyeBreakAutoClose) || (moveActive && moveAutoClose);
+  if (!reminderCountingDown && millis() - lastDataTick >= DATA_TICK_MS) {
     lastDataTick = millis();
-    ensureSunTimesForToday();
-    ensureWeather();
-    ensureKpIndex();
-    ensureHaData();
-    checkMidnightHabitReset();
+#if DESKBUDDY_SD_WAV
+    if (!isMusicBusy(cydMusicState()))
+#endif
+    {
+#if DESKBUDDY_WEATHER_METRICS
+      updateWeatherMetrics();
+#endif
+#if DESKBUDDY_NWS_ALERTS
+      updateNwsAlerts(LAT, LNG, hasTlsBufferSpace());
+#endif
+#if DESKBUDDY_HOME_ASSISTANT
+      ensureHaData();
+#endif
+    }
+    checkDailyResets();
   }
 
-  // Reminder triggers
+  const unsigned long now = millis();
   if (!eyeBreakActive && !moveActive && !timerDoneDialogOpen) {
-    if (eyeBreakEnabled && millis() - lastEyeBreakMs >= (unsigned long)eyeBreakIntervalMin * 60000UL) {
-      eyeBreakActive  = true;
-      eyeBreakStartMs = millis();
-      cacheEyeBreak   = "";
-      wakeDisplay(false);
-    } else if (moveEnabled && millis() - lastMoveMs >= (unsigned long)moveIntervalMin * 60000UL) {
-      moveActive = true;
-      cacheMove  = "";
+    eyeBreakActive = eyeBreakEnabled && now - lastEyeBreakMs >= eyeBreakIntervalMin * 60000UL;
+    moveActive = !eyeBreakActive && moveEnabled && now - lastMoveMs >= moveIntervalMin * 60000UL;
+    if (eyeBreakActive || moveActive) {
+      reminderStartMs = now;
+      displayedReminderSeconds = REMINDER_REDRAW;
       wakeDisplay(false);
     }
   }
 
-  // Eye break auto-dismiss
-  if (eyeBreakActive && millis() - eyeBreakStartMs >= EYE_BREAK_DURATION_MS) {
-    eyeBreakActive = false;
-    cacheEyeBreak  = "";
-    lastEyeBreakMs = millis();
-    pageDirty = true;
+  if (now - reminderStartMs >= REMINDER_AUTO_CLOSE_MS) {
+    if (eyeBreakActive && eyeBreakAutoClose) dismissReminder(eyeBreakActive, lastEyeBreakMs);
+    if (moveActive && moveAutoClose) dismissReminder(moveActive, lastMoveMs);
   }
 
   if (eyeBreakActive) {
-    drawEyeBreakOverlay();
+    drawReminderOverlay("Eye break", eyeBreakText, eyeBreakAutoClose);
   } else if (moveActive) {
-    drawMoveReminderOverlay();
+    drawReminderOverlay("Move!", moveText, moveAutoClose);
   } else if (pageDirty || lastDrawnPage != currentPage) {
     drawCurrentPageFull();
     updateCurrentPageDynamic();
@@ -4054,5 +5512,8 @@ void loop() {
     dataDirty = false;
   }
 
+#if DESKBUDDY_SD_WAV
+  if (currentPage == PAGE_AUDIO && !eyeBreakActive && !moveActive && !timerDoneDialogOpen) updateAudioDynamic();
+#endif
   delay(10);
 }

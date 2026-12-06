@@ -45,6 +45,20 @@ You can find coordinates for your city on [Google Maps](https://maps.google.com)
 
 > `secrets.h` is listed in `.gitignore` and will never be committed.
 
+### WiFi from the SD card
+
+Create a UTF-8 text file named `deskbuddy.ini` in the root of a FAT32-formatted microSD card. Use the SSID and password of your 2.4 GHz network.
+
+```ini
+[wifi]
+ssid=Your network name
+password=Your network password
+```
+
+Insert the card into the CYD and reboot. DeskBuddy reads the file at startup and uses those credentials for WiFi. A missing, unreadable, or invalid file falls back to the credentials in `secrets.h`. You can leave the example WiFi values in `secrets.h` if you use the card.
+
+For an open network, use `password=`. Use double quotes to preserve spaces at the beginning or end of a value. Put comments on their own lines starting with `#` or `;`. The card stores the password as plain text.
+
 ---
 
 ## 3. Flash: PlatformIO CLI (USB)
@@ -98,7 +112,9 @@ Once the device is on your network, you can update firmware without touching a U
 2. Open `http://<device-ip>/update` in your browser
 3. Select the `firmware.bin` from `.pio/build/esp32dev/` and click Flash
 
-> Changes to `secrets.h` (WiFi credentials, default location) are compiled into the firmware, so those always require a rebuild followed by a USB or OTA flash. Everything else (themes, widgets, reminders, timezone, etc.) is saved to NVS on the device and can be changed live from the web UI without reflashing.
+> Changes to `deskbuddy.ini` take effect after rebooting. Changes to `secrets.h` (fallback WiFi credentials, default location) require a rebuild followed by a USB or OTA flash. Device web settings are saved to NVS and apply without reflashing.
+
+Upgrading from a build that predates Bluetooth audio requires one USB flash to install the larger app partitions. Later builds can be updated over WiFi.
 
 ---
 
@@ -130,12 +146,74 @@ Open `http://<device-ip>` in any browser on the same network.
 | Units (metric / imperial) | Location section |
 | Eye break reminder | Reminders section |
 | Movement reminder | Reminders section |
+| Display orientation | Settings → Display |
+| Light-sensor dimming | Settings → Display |
 | Focus timer presets | Timer section |
 | Nickname | General section |
 | Sleep / dim behavior | Display section |
 | Home Assistant config | HA section |
 
+In **Settings → Display**, choose **Rotated (180°)** to mount the display the opposite way. Touch coordinates rotate with the screen. To use the light sensor, turn on **Dim automatically in the dark** and set a threshold between the live readings you see in a bright and dark room. Higher readings mean less light. The power button can brighten the screen temporarily while it is dark.
+
 All settings are saved to the device's non-volatile storage (NVS) and survive reboots. No reflashing needed.
+
+### Bluetooth timer audio
+
+Open the **Audio** tab and enter the exact Bluetooth name of your speaker or headphones. Put the device in pairing mode, then select **Apply and restart**. Return to the Audio tab after DeskBuddy reconnects to WiFi. When the status reads **Ready**, select **Play test chime** to check the connection. DeskBuddy also plays this chime when a focus timer or Pomodoro phase ends.
+
+DeskBuddy remembers the speaker and tries to reconnect when it starts. If the connection times out, use **Reconnect** on the LCD's **Info** screen. Put the speaker in pairing mode if it cannot be found. Clear the device name in the web settings and apply to turn Bluetooth audio off.
+
+### Play music on the touchscreen
+
+Put 44.1 kHz, 16-bit stereo PCM `.wav` files anywhere on the microSD card. Open **Audio** on the CYD touchscreen and swipe the file list up or down. Tap a folder to open it or tap the back arrow to go up one level. Select a file and tap the play icon when the speaker is connected. Pause holds your place, play resumes, stop ends playback, and skip starts the next track. Playback advances through the remaining tracks in the same folder and stops at the end. The LCD's **Info** screen shows the speaker name and connection status. Its **Test tone** button plays the same sound as the timer.
+
+The `esp32dev-mp3` build also plays mono and stereo MPEG-1 and MPEG-2 Layer III (`.mp3`) files from the same folder. WAV and MP3 tracks share the same list and advance in sequence.
+
+Use **−** and **+** at the top of the LCD Audio screen to adjust track volume in 10% steps. DeskBuddy remembers the setting after a restart.
+
+### Internet radio
+
+In the `esp32dev-mp3-radio` build, create a plain-text file such as `My Station.ird` anywhere on the SD card. Put one direct HTTP MP3 stream URL on its first line, for example `http://radio.example.org:8000/live.mp3`. Turn on Wi-Fi, select the station file in **Audio**, and tap **Play**. Radio uses the same playback and volume controls as SD tracks.
+
+The radio player accepts direct `http://` MP3 streams with HTTP or ICY responses. HTTPS, redirects, playlists, and other codecs require a different stream URL. A station only starts when you select it or skip to it. Automatic track advance plays local files in the folder.
+
+### Optional features at build time
+
+| PlatformIO command | Features included |
+|---|---|
+| `pio run` | Standard build with Home Assistant, Habits, and SD WAV playback |
+| `pio run -e esp32dev-sd` | SD WAV playback, with Home Assistant and Habits disabled |
+| `pio run -e esp32dev-no-wav` | Home Assistant, Habits, SD WAV playback, and Bluetooth disabled |
+| `pio run -e esp32dev-no-weather` | Adds all four weather feeds to the features disabled in `esp32dev-no-wav` |
+| `pio run -e esp32dev-wav-only` | SD WAV playback and Bluetooth, with Home Assistant, Habits, and all four weather feeds disabled |
+| `pio run -e esp32dev-mp3` | The same features as `esp32dev-wav-only` plus SD MP3 playback |
+| `pio run -e esp32dev-mp3-no-notes` | The same features as `esp32dev-mp3` with Notes and Quick Note disabled |
+| `pio run -e esp32dev-mp3-wifi-core1` | The no-notes audio build with the Wi-Fi driver on core 1 for playback testing |
+| `pio run -e esp32dev-mp3-radio` | Adds `.ird` internet radio stations to the Wi-Fi-core-1 audio build |
+
+For a custom build, add the desired flags to the environment's `build_flags` in `platformio.ini`.
+
+- `-DDESKBUDDY_HOME_ASSISTANT=0` removes the HA tab, widgets, settings, and polling.
+- `-DDESKBUDDY_HABITS=0` removes the Habits tab, widget, settings, and habit-based accent color shifts.
+- `-DDESKBUDDY_NOTES=0` removes the Notes tab, Quick Note widget, web controls, and notes API. Saved notes remain in storage and return when you install a build with Notes enabled.
+- `-DDESKBUDDY_SD_WAV=0` removes the LCD Audio tab and SD playback. A custom build can still use Bluetooth for timer chimes.
+- `-DDESKBUDDY_SD_MP3=1` adds SD MP3 playback. Start from the `esp32dev-mp3` environment to inherit the decoder dependency and shared SD playback code.
+- `-DDESKBUDDY_BLUETOOTH=0` removes speaker pairing, Bluetooth settings, test tones, and timer chimes. Because SD WAV playback uses the Bluetooth speaker, it also defaults to off with this flag. Wi-Fi configuration from `deskbuddy.ini` is available in all builds.
+- `-DDESKBUDDY_FORECAST=0` removes Open-Meteo conditions, rain, wind, and UV.
+- `-DDESKBUDDY_SUN_TIMES=0` removes sunrise and sunset times.
+- `-DDESKBUDDY_KP_INDEX=0` removes NOAA's Kp index.
+- `-DDESKBUDDY_NWS_ALERTS=0` removes NWS alerts.
+- `-DDESKBUDDY_WEATHER=0` sets all four weather flags to off by default. It leaves the clock and its network time sync available.
+
+The firmware for each build is `.pio/build/<environment>/firmware.bin`. If a Home slot used a disabled widget, that slot shows its default widget until you re-enable the feature or change that slot in settings.
+
+### Manage the SD card and install firmware
+
+Open **SD Card** from the DeskBuddy web settings. You can browse folders and upload, download, rename, or delete files. Use **Rename** next to a file to give it a new name in the same folder. Uploads and renames keep existing files with the same name in place. The Wi-Fi credentials file, `deskbuddy.ini`, is protected from web access.
+
+To update from the touchscreen, put an ESP32 application `firmware.bin` in the root of the card. You can give each build its own `.bin` name. Tap **Info → SD Flash**, select the file, then tap **Flash → Confirm**. This works with Wi-Fi off. You can also use the **Flash** button beside a `.bin` on the web SD Card page.
+
+Stop SD music before using either interface. The LCD shows the percentage written, then shows when DeskBuddy is verifying and restarting. The updater writes to the alternate OTA slot. Use the application's `firmware.bin` file from PlatformIO.
 
 ---
 
@@ -155,11 +233,11 @@ Leave the label empty to disable it.
 
 Both reminders appear as a full-screen overlay on any page and wake the display if it is dimmed.
 
-**Eye break (20-20-20 rule):** fires every N minutes, shows "Look away" with a 20-second countdown that auto-dismisses. Tap to dismiss early.
+**Eye break (20-20-20 rule)** shows “Look 6m away” by default. Auto-close is on by default.
 
-**Movement reminder:** fires every N minutes, shows "Time to move!" — tap anywhere to dismiss.
+**Movement reminder** shows “Time to stretch” by default. Auto-close is off by default.
 
-Configure both in the **Reminders** section of the device web UI. The interval range is 5–120 minutes.
+In the web UI’s **Reminders** section, edit each message, set its interval from 5 to 120 minutes, and choose whether it closes automatically after 20 seconds. Tap the screen to close either reminder early.
 
 ---
 
@@ -196,9 +274,9 @@ This should not happen with the PlatformIO build. `LGFX_config.hpp` is preconfig
 
 ### WiFi does not connect
 
-- Check your SSID and password in `secrets.h`
+- Check your SSID and password in `deskbuddy.ini` on the SD card, or in `secrets.h` if you use compiled settings
 - Make sure the network is 2.4 GHz (the ESP32 does not support 5 GHz)
-- Rebuild and reflash after editing `secrets.h`
+- Reboot after editing `deskbuddy.ini`. Rebuild and reflash after editing `secrets.h`
 
 ### Time or weather is wrong
 
@@ -212,4 +290,4 @@ This should not happen with the PlatformIO build. `LGFX_config.hpp` is preconfig
 
 ### I changed `secrets.h` but the device still uses the old values
 
-`secrets.h` is compiled into the firmware. Any change requires a rebuild and reflash (USB or OTA). Runtime settings changed via the web UI are saved to NVS immediately without reflashing.
+A valid `deskbuddy.ini` takes precedence over `secrets.h` for WiFi credentials. Changes to `secrets.h` require a rebuild and reflash (USB or OTA).
