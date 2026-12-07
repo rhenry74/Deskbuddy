@@ -47,7 +47,7 @@ You can find coordinates for your city on [Google Maps](https://maps.google.com)
 
 ### WiFi from the SD card
 
-Create a UTF-8 text file named `deskbuddy.ini` in the root of a FAT32-formatted microSD card. Use the SSID and password of your 2.4 GHz network.
+Copy the bundled `deskbuddy.ini` to the root of a FAT32-formatted microSD card. Edit the copy on the card with the SSID and password of your 2.4 GHz network. [Download `deskbuddy.ini`](sd/deskbuddy.ini)
 
 ```ini
 [wifi]

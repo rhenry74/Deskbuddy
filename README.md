@@ -117,7 +117,7 @@ For WiFi settings you can change without reflashing, put [`deskbuddy.ini` on the
 
 The latest packaged build, [`DB-NoHA-Habits-Wx-WAV.bin`](sd/DB-NoHA-Habits-Wx-WAV.bin), includes Habits, weather, Wi-Fi profiles, and Bluetooth WAV playback with the LCD EQ. The other prebuilt profiles in [`sd/`](sd/) are from an earlier build. The [`music/` folder](sd/music/) contains a WAV tone, a matching MP3, and a Radio Paradise station file.
 
-Copy the firmware and music you want to a FAT32 microSD card. To configure Wi-Fi, copy [`deskbuddy.ini.example`](sd/deskbuddy.ini.example) to the root as `deskbuddy.ini` and enter your network details. Use **Info → SD Flash** to select a firmware image on a CYD already running this fork.
+Copy the firmware and music you want to a FAT32 microSD card. To configure Wi-Fi, copy the bundled `deskbuddy.ini` to the card root and enter your network details in the copy on the card. Use **Info → SD Flash** to select a firmware image on a CYD already running this fork. [Download `deskbuddy.ini`](sd/deskbuddy.ini)
 
 Or use the **Python configurator** (`python configurator.py`) for a browser-based build, flash, and OTA tool. After the initial USB flash, future updates can be pushed wirelessly.
 
