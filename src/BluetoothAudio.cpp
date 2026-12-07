@@ -247,6 +247,7 @@ void startBluetoothAudio(const char *speakerName) {
   startupState = startingMarker;
   esp_bt_controller_config_t config = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
   config.mode = ESP_BT_MODE_CLASSIC_BT;
+  config.bt_max_acl_conn = 1;  // DeskBuddy connects to one speaker at a time.
   if (esp_bt_controller_mem_release(ESP_BT_MODE_BLE) != ESP_OK ||
       esp_bt_controller_init(&config) != ESP_OK ||
       esp_bt_controller_enable(ESP_BT_MODE_CLASSIC_BT) != ESP_OK) {

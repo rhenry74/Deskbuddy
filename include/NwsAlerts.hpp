@@ -2,7 +2,7 @@
 
 #include <WString.h>
 
-enum class NwsAlertState { Waiting, Current, Unavailable, OutsideCoverage, Stale };
+enum class NwsAlertState { Waiting, Offline, Current, LowMemory, Unavailable, OutsideCoverage, Stale };
 
 struct NwsAlert {
   String event;
@@ -18,7 +18,8 @@ struct NwsAlerts {
   unsigned revision = 0;
 };
 
-void updateNwsAlerts(float latitude, float longitude, bool canUseTls);
+// Returns the headline of the highest-severity new Severe or Extreme alert.
+String updateNwsAlerts(float latitude, float longitude, bool canUseTls);
 void resetNwsAlerts();
 NwsAlertState nwsAlertState();
 const NwsAlerts &nwsAlerts();

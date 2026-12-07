@@ -32,7 +32,11 @@
 #include "CydSdFirmware.hpp"
 #include "CydSdWeb.hpp"
 #include "CydSpi.hpp"
+#include "SdWifiProfiles.hpp"
 #include "LGFX_config.hpp"
+#if DESKBUDDY_WAV_EQ
+#include "CydEqualizer.hpp"
+#endif
 #if DESKBUDDY_NWS_ALERTS
 #include "NwsAlerts.hpp"
 #endif
@@ -74,8 +78,7 @@ static const bool TOUCH_FLIP_Y  = false;
 // =========================================================
 WebServer server(80);
 Preferences prefs;
-static String sdWifiSsid;
-static String sdWifiPassword;
+static SdWifiProfiles sdWifiProfiles;
 #if DESKBUDDY_BLUETOOTH
 static String bluetoothSpeakerName;
 #endif
@@ -212,6 +215,9 @@ enum HomeWidgetType {
 #if DESKBUDDY_NOTES
   HOME_WIDGET_QUICK_NOTE,
 #endif
+#if DESKBUDDY_SD_WAV
+  HOME_WIDGET_CURRENT_TRACK,
+#endif
 };
 
 constexpr HomeWidgetType defaultHomeWidgets[] = {
@@ -259,6 +265,12 @@ enum Page {
 #if DESKBUDDY_NWS_ALERTS
   PAGE_WEATHER_ALERTS = 8,
 #endif
+#if DESKBUDDY_WAV_EQ
+  PAGE_EQ = 9,
+#endif
+#if DESKBUDDY_WIFI_PROFILES
+  PAGE_WIFI_PROFILES = 10,
+#endif
 };
 
 constexpr struct {
@@ -283,11 +295,22 @@ constexpr struct {
 #if DESKBUDDY_SD_WAV
   {PAGE_AUDIO, "Audio"},
 #endif
+#if DESKBUDDY_WAV_EQ
+  {PAGE_EQ, "EQ"},
+#endif
 };
 constexpr int NAV_COUNT = sizeof(navTabs) / sizeof(navTabs[0]);
 
 Page currentPage = PAGE_HOME;
 Page lastDrawnPage = (Page)-1;
+
+#if DESKBUDDY_NWS_ALERTS
+static String weatherAlertText;
+static unsigned long lastNwsCheckMs = 0;
+#if DESKBUDDY_BLUETOOTH
+static bool weatherAlertNeedsChime = false;
+#endif
+#endif
 
 unsigned long lastClockTick = 0;
 unsigned long lastDataTick  = 0;
@@ -349,6 +372,9 @@ const char* homeWidgetKey(HomeWidgetType type) {
 #if DESKBUDDY_NOTES
     case HOME_WIDGET_QUICK_NOTE: return "quicknote";
 #endif
+#if DESKBUDDY_SD_WAV
+    case HOME_WIDGET_CURRENT_TRACK: return "current-track";
+#endif
     default:                     return "week";
   }
 }
@@ -385,6 +411,9 @@ const char* homeWidgetLabel(HomeWidgetType type) {
 #if DESKBUDDY_NOTES
     case HOME_WIDGET_QUICK_NOTE: return "Quick Note";
 #endif
+#if DESKBUDDY_SD_WAV
+    case HOME_WIDGET_CURRENT_TRACK: return "Current track";
+#endif
     default:                     return "Week";
   }
 }
@@ -419,6 +448,9 @@ HomeWidgetType homeWidgetFromKey(const String& key, HomeWidgetType fallback) {
   if (key == "countdown")  return HOME_WIDGET_COUNTDOWN;
 #if DESKBUDDY_NOTES
   if (key == "quicknote")  return HOME_WIDGET_QUICK_NOTE;
+#endif
+#if DESKBUDDY_SD_WAV
+  if (key == "current-track") return HOME_WIDGET_CURRENT_TRACK;
 #endif
   return fallback;
 }
@@ -779,6 +811,9 @@ void wakeDisplay(bool clearManualMode = true);
 void setBacklight(int value);
 static void applyDisplayBacklight();
 void setWifiEnabled(bool enabled);
+#if DESKBUDDY_WIFI_PROFILES
+static const char *selectSdWifiProfile(size_t index);
+#endif
 int sanitizeTimerMinutes(int value);
 void drawHydrationWidget(int x, int y, int w, int h, String& cache, bool force);
 #if DESKBUDDY_HABITS
@@ -1227,6 +1262,9 @@ static bool isAmbientDimmed() {
 }
 
 static bool isBacklightDimmed() {
+#if DESKBUDDY_NWS_ALERTS
+  if (!weatherAlertText.isEmpty()) return false;
+#endif
   return sleepDimmed || (isAmbientDimmed() && !timerDoneDialogOpen && !eyeBreakActive && !moveActive);
 }
 
@@ -1302,6 +1340,9 @@ void toggleSleepMode() {
 }
 
 void handleAutoSleep() {
+#if DESKBUDDY_NWS_ALERTS
+  if (!weatherAlertText.isEmpty()) return;
+#endif
   if (focusMenuOpen || timerDoneDialogOpen) return;
   if (sleepIntervalMin <= 0) return;
 
@@ -1509,6 +1550,11 @@ void loadStoredSettings() {
 void resetDataCaches() {
 #if DESKBUDDY_NWS_ALERTS
   resetNwsAlerts();
+  weatherAlertText.clear();
+#if DESKBUDDY_BLUETOOTH
+  weatherAlertNeedsChime = false;
+#endif
+  applyDisplayBacklight();
 #endif
 #if DESKBUDDY_FORECAST
   tempC = NAN;
@@ -2037,6 +2083,11 @@ int drawWrappedTextLimited(int x, int y, int maxW, const String& text, int font,
 // =========================================================
 void drawClockCard(bool force = false) {
   const int x = 8, y = PAGE_ROW1_Y, w = 224, h = HOME_WIDGET_H;
+  const int textX = x + 10;
+  constexpr int clockTextWidth = 131;
+  constexpr int dateOffset = 43;
+  constexpr int contextOffset = 59;
+  constexpr int detailsBottom = 67;
 
   time_t now = time(nullptr);
   struct tm tmNow;
@@ -2072,11 +2123,11 @@ void drawClockCard(bool force = false) {
   if (redrawCard) drawCard(x, y, w, h, true);
   tft.setTextDatum(TL_DATUM);
   if (redrawTime) {
-    tft.fillRect(x + 10, y + 11, 131, 32, COL_PANEL);
+    tft.fillRect(textX, y + 11, clockTextWidth, dateOffset - 11, COL_PANEL);
     tft.setTextColor(COL_TEXT, COL_PANEL);
     const int splitAt = useUsRegionFormat() ? timeBuf.lastIndexOf(' ') : -1;
     const String clockMain = splitAt > 0 ? timeBuf.substring(0, splitAt) : timeBuf;
-    tft.drawString(clockMain, x + 10, y + 11, 4);
+    tft.drawString(clockMain, textX, y + 11, 4);
     if (splitAt > 0) {
       const int suffixX = x + 14 + tft.textWidth(clockMain.c_str(), lgfxFont(4));
       tft.drawString(timeBuf.substring(splitAt + 1), suffixX, y + 18, 2);
@@ -2085,14 +2136,25 @@ void drawClockCard(bool force = false) {
   }
 
   if (redrawDetails) {
-    tft.fillRect(x + 10, y + 45, 131, 22, COL_PANEL);
+    tft.fillRect(textX, y + dateOffset, clockTextWidth, detailsBottom - dateOffset, COL_PANEL);
     tft.fillRect(x + 142, y + 12, 78, 48, COL_PANEL);
+    constexpr int weekGap = 7;
+    const int dateWidth = tft.textWidth(dateBuf.c_str(), lgfxFont(2)) + weekGap +
+                          tft.textWidth(weekBuf.c_str(), lgfxFont(2));
+    const int dateFont = dateWidth <= clockTextWidth ? 2 : 1;
+    const int weekX = textX + tft.textWidth(dateBuf.c_str(), lgfxFont(dateFont)) + weekGap;
+    tft.setClipRect(textX, y + dateOffset, clockTextWidth, contextOffset - dateOffset);
     tft.setTextColor(COL_DIM, COL_PANEL);
-    tft.drawString(dateBuf, x + 10, y + 45, 2);
-    const int dateTextW = tft.textWidth(dateBuf.c_str(), lgfxFont(2));
-    tft.drawString(weekBuf, x + 17 + dateTextW, y + 45, 2);
+    tft.drawString(dateBuf, textX, y + dateOffset, dateFont);
+    tft.drawString(weekBuf, weekX, y + dateOffset, dateFont);
+    tft.clearClipRect();
+
     tft.setTextColor(COL_ACCENT, COL_PANEL);
-    if (!contextClock.isEmpty()) tft.drawString(contextClock, x + 10, y + 57, 1);
+    if (!contextClock.isEmpty()) {
+      tft.setClipRect(textX, y + contextOffset, clockTextWidth, detailsBottom - contextOffset);
+      tft.drawString(contextClock, textX, y + contextOffset, 1);
+      tft.clearClipRect();
+    }
 #if DESKBUDDY_SUN_TIMES
     drawCleanSunIcon(x + 151, y + 22, COL_ACCENT);
     drawMoonIcon(x + 151, y + 50, COL_ACCENT);
@@ -2233,6 +2295,41 @@ static void drawQuickNoteWidget(int x, int y, int w, int h, String &cache, bool 
 }
 #endif
 
+#if DESKBUDDY_SD_WAV
+static void drawCurrentTrackWidget(int x, int y, int w, int h, String &cache, bool force) {
+  const auto state = cydMusicState();
+  const bool active = state == CydMusicState::Playing || state == CydMusicState::Paused;
+  char key[100];
+  const size_t prefix = snprintf(key, sizeof(key), "%u:", static_cast<unsigned>(state));
+  char *track = key + prefix;
+  const size_t capacity = sizeof(key) - prefix;
+  const size_t length = active ? copyCydMusicCurrentTrack(track, capacity) : 0;
+  if (!force && cache == key) return;
+  cache = key;
+
+  beginHomeWidget(x, y, w, h, active);
+  tft.setTextColor(COL_DIM, COL_PANEL);
+  tft.drawString("Current track", x + 10, y + 8, 2);
+  const int width = w - 20;
+  const char *status = state == CydMusicState::Idle ? "Nothing playing" : cydMusicStatusText(state);
+  if (*track) {
+    // The player only publishes WAV, MP3, and IRD filenames.
+    if (length > 4 && length < capacity) track[length - 4] = '\0';
+    if (tft.textWidth(track, lgfxFont(2)) <= width) {
+      tft.setTextColor(COL_TEXT, COL_PANEL);
+      tft.drawString(track, x + 10, y + 29, 2);
+    } else {
+      drawWrappedTextLimited(x + 10, y + 26, width, track, 1, COL_TEXT, COL_PANEL, 3);
+    }
+    tft.setTextColor(COL_DIM, COL_PANEL);
+    tft.drawString(status, x + 10, y + h - 14, 1);
+  } else {
+    drawWrappedTextLimited(x + 10, y + 34, width, status, 1, COL_TEXT, COL_PANEL, 2);
+  }
+  finishHomeWidget();
+}
+#endif
+
 void drawHomeSlotWidget(int slot, bool force = false) {
   int x, y, w, h;
   getHomeSlotRect(slot, x, y, w, h);
@@ -2296,6 +2393,11 @@ void drawHomeSlotWidget(int slot, bool force = false) {
 #if DESKBUDDY_NOTES
     case HOME_WIDGET_QUICK_NOTE:
       drawQuickNoteWidget(x, y, w, h, cacheHomeSlots[slot], force);
+      break;
+#endif
+#if DESKBUDDY_SD_WAV
+    case HOME_WIDGET_CURRENT_TRACK:
+      drawCurrentTrackWidget(x, y, w, h, cacheHomeSlots[slot], force);
       break;
 #endif
   }
@@ -2435,6 +2537,19 @@ static void drawReminderOverlay(const char *title, const String &text, bool auto
   }
   displayedReminderSeconds = remaining;
 }
+
+#if DESKBUDDY_NWS_ALERTS
+static void showNewWeatherAlert(String notification) {
+  if (notification.isEmpty()) return;
+  Serial.println("Weather: new severe alert: " + notification);
+  weatherAlertText = std::move(notification);
+  displayedReminderSeconds = REMINDER_REDRAW;
+  wakeDisplay(false);
+#if DESKBUDDY_BLUETOOTH
+  weatherAlertNeedsChime = true;
+#endif
+}
+#endif
 
 // =========================================================
 // PAGES
@@ -2621,8 +2736,10 @@ static void drawActionButton(int x, int y, int width, int height, const char *la
 static const char *weatherAlertsStatus() {
   switch (nwsAlertState()) {
     case NwsAlertState::Waiting: return "Waiting to check NWS alerts";
+    case NwsAlertState::Offline: return "Waiting for Wi-Fi";
     case NwsAlertState::Current: return nwsAlerts().count ? "Active NWS alerts" : "No active NWS alerts";
     case NwsAlertState::OutsideCoverage: return "NWS does not cover this location";
+    case NwsAlertState::LowMemory: return "Waiting for memory to check alerts";
     case NwsAlertState::Unavailable: return "NWS alerts unavailable";
     case NwsAlertState::Stale: return "NWS alert check overdue";
   }
@@ -2732,7 +2849,11 @@ void updateStatusDynamic() {
   if (w != lastWifiText) {
     tft.fillRect(18, STATUS_WIFI_Y + 26, 88, 27, COL_PANEL);
     tft.setTextColor(COL_DIM, COL_PANEL);
+#if DESKBUDDY_WIFI_PROFILES
+    tft.drawString("Wi-Fi profiles", 18, STATUS_WIFI_Y + 7, 2);
+#else
     tft.drawString("WiFi", 18, STATUS_WIFI_Y + 7, 2);
+#endif
     tft.setTextColor(statusColor(), COL_PANEL);
     tft.drawString(w, 18, STATUS_WIFI_Y + 28, 2);
     lastWifiText = w;
@@ -2814,6 +2935,52 @@ void updateStatusDynamic() {
     lastNetworkToggleText = networkLabel;
   }
 }
+
+#if DESKBUDDY_WIFI_PROFILES
+constexpr int WIFI_PROFILE_ROW_Y = 45;
+constexpr int WIFI_PROFILE_ROW_STEP = 33;
+constexpr int WIFI_PROFILE_ROW_H = 29;
+static const char *wifiProfileError = nullptr;
+static const char *drawnWifiProfileStatus = nullptr;
+
+static void updateWifiProfilesStatus() {
+  const char *status = wifiProfileError;
+  if (!status) {
+    if (!wifiEnabled) status = "Wi-Fi disabled";
+    else if (wifiConnectInProgress) status = "Connecting...";
+    else status = WiFi.status() == WL_CONNECTED ? "Connected" : "Offline";
+  }
+  if (status == drawnWifiProfileStatus) return;
+  drawnWifiProfileStatus = status;
+  tft.fillRect(18, 221, 204, 35, COL_PANEL);
+  drawWrappedTextLimited(18, 223, 204, status, 2, COL_DIM, COL_PANEL, 2);
+}
+
+static void drawWifiProfilesPage() {
+  tft.fillScreen(COL_BG);
+  drawTopBar("Wi-Fi profiles");
+  drawActionButton(112, 4, 60, 25, "Back", true);
+  drawNavBar();
+  drawCard(8, 41, 224, 225, true);
+  if (!sdWifiProfiles.count) {
+    drawWrappedTextLimited(18, 52, 204, "No profiles in deskbuddy.ini", 2, COL_TEXT, COL_PANEL, 3);
+  }
+  for (size_t i = 0; i < sdWifiProfiles.count; ++i) {
+    const int y = WIFI_PROFILE_ROW_Y + i * WIFI_PROFILE_ROW_STEP;
+    const bool selected = sdWifiProfiles.selected == i;
+    const uint16_t background = selected ? COL_ACCENT : COL_PANEL_ALT;
+    tft.fillRoundRect(14, y, 212, WIFI_PROFILE_ROW_H, 5, background);
+    tft.setClipRect(22, y, selected ? 145 : 196, WIFI_PROFILE_ROW_H);
+    tft.setTextColor(selected ? TFT_BLACK : COL_TEXT, background);
+    tft.drawString(sdWifiProfiles.labels[i], 22, y + 7, 2);
+    tft.clearClipRect();
+    if (selected) tft.drawString("Selected", 171, y + 11, 1);
+  }
+  drawnWifiProfileStatus = nullptr;
+  updateWifiProfilesStatus();
+  lastDrawnPage = PAGE_WIFI_PROFILES;
+}
+#endif
 
 // =========================================================
 // HABIT PAGE
@@ -3585,6 +3752,282 @@ static bool handleAudioTouch(int x, int y) {
 }
 #endif
 
+#if DESKBUDDY_WAV_EQ
+constexpr int EQ_GRAPH_X = 35;
+constexpr int EQ_ATTENUATION_Y = 43;
+constexpr int EQ_GRAPH_Y = 72;
+constexpr int EQ_GRAPH_W = 184;
+constexpr int EQ_GRAPH_H = 60;
+constexpr float EQ_GRAPH_MAX_DB = 10.0f;
+constexpr int EQ_BAND_Y = 150;
+constexpr int EQ_BAND_X = 18;
+constexpr int EQ_BAND_STEP = 41;
+constexpr int EQ_BAND_W = 39;
+constexpr int EQ_BAND_H = 23;
+constexpr int EQ_ROW_Y = 177;
+constexpr int EQ_ROW_STEP = 26;
+constexpr int EQ_ROW_H = 24;
+constexpr char EQ_PRESET_KEY[] = "wavEqV5";
+constexpr unsigned long EQ_SAVE_DELAY_MS = 900;
+constexpr unsigned long EQ_SAVE_RETRY_MS = 5000;
+enum EqRedraw : uint8_t {
+  EQ_REDRAW_PRESETS = 1 << 0,
+  EQ_REDRAW_ATTENUATION = 1 << 1,
+  EQ_REDRAW_GRAPH = 1 << 2,
+  EQ_REDRAW_BANDS = 1 << 3,
+  EQ_REDRAW_FREQUENCY = 1 << 4,
+  EQ_REDRAW_Q = 1 << 5,
+  EQ_REDRAW_GAIN = 1 << 6,
+  EQ_REDRAW_STATUS = 1 << 7,
+  EQ_REDRAW_CONTROLS = EQ_REDRAW_FREQUENCY | EQ_REDRAW_Q | EQ_REDRAW_GAIN,
+  EQ_REDRAW_ALL = 0xff,
+};
+static CydEqPresets eqPresets;
+static unsigned eqSelectedBand = 0;
+static unsigned long eqChangedMs = 0;
+static bool eqSavePending = false;
+static bool eqSaveFailed = false;
+static uint8_t eqRedraw = 0;
+
+static void loadEqPresets() {
+  if (prefs.isKey(EQ_PRESET_KEY) &&
+      prefs.getBytes(EQ_PRESET_KEY, &eqPresets, sizeof(eqPresets)) == sizeof(eqPresets)) {
+    eqPresets.active = eqPresets.active == 1 ? 1 : 0;
+    eqPresets.flat = eqPresets.flat != 0;
+    for (auto &slot : eqPresets.slots) normalizeCydEqSettings(slot);
+  } else {
+    CydEqSettings storedEq;
+    if (!prefs.isKey("wavEqV4") || prefs.getBytes("wavEqV4", &storedEq, sizeof(storedEq)) != sizeof(storedEq)) {
+      const bool hasManualAttenuation = prefs.isKey("wavEqV3") &&
+          prefs.getBytes("wavEqV3", &storedEq, sizeof(storedEq)) == sizeof(storedEq);
+      if (hasManualAttenuation ||
+          (prefs.isKey("wavEqV2") &&
+           prefs.getBytes("wavEqV2", storedEq.bands, sizeof(storedEq.bands)) == sizeof(storedEq.bands))) {
+        storedEq = cydEqSettingsFromWholeDb(storedEq);
+      } else {
+        storedEq = cydEqSettingsFromLegacyGains(prefs.getUInt("wavEq", 0));
+      }
+      normalizeCydEqSettings(storedEq);
+      if (!hasManualAttenuation) storedEq.attenuationHalfDb = cydEqLegacyAttenuation(storedEq);
+    }
+    normalizeCydEqSettings(storedEq);
+    eqPresets.slots[0] = storedEq;
+    eqPresets.slots[1] = storedEq;
+    eqPresets.active = 0;
+    eqPresets.flat = 0;
+  }
+  setCydEqSettings(cydEqPlaybackSettings(eqPresets));
+}
+
+static void applyEqChange(uint8_t redraw) {
+  setCydEqSettings(cydEqPlaybackSettings(eqPresets));
+  eqChangedMs = millis();
+  eqSavePending = true;
+  eqRedraw |= redraw;
+}
+
+static void updateEqSave() {
+  const unsigned long delayMs = eqSaveFailed ? EQ_SAVE_RETRY_MS : EQ_SAVE_DELAY_MS;
+  if (!eqSavePending || millis() - eqChangedMs < delayMs) return;
+
+  const bool failed = prefs.putBytes(EQ_PRESET_KEY, &eqPresets, sizeof(eqPresets)) != sizeof(eqPresets);
+  if (eqSaveFailed != failed && currentPage == PAGE_EQ) eqRedraw |= EQ_REDRAW_STATUS;
+  eqSaveFailed = failed;
+  eqSavePending = failed;
+  eqChangedMs = millis();
+}
+
+static void formatEqDb(char *text, size_t size, int halfDb, bool showPlus) {
+  const char *sign = halfDb < 0 ? "-" : showPlus && halfDb > 0 ? "+" : "";
+  const unsigned magnitude = abs(halfDb);
+  snprintf(text, size, "%s%u.%u dB", sign, magnitude / 2, magnitude % 2 ? 5u : 0u);
+}
+
+static void drawEqControl(const char *value, int y, bool canLower, bool canRaise) {
+  tft.fillRect(119, y, 69, EQ_ROW_H, COL_PANEL);
+  tft.setTextColor(COL_TEXT, COL_PANEL);
+  tft.drawCentreString(value, 153, y + 5, lgfxFont(2));
+  drawActionButton(91, y, 28, EQ_ROW_H, "-", canLower);
+  drawActionButton(188, y, 28, EQ_ROW_H, "+", canRaise);
+}
+
+constexpr int eqTickOffsets[] = {0, 43, 104, 166, EQ_GRAPH_W};
+
+static void drawEqGraph(unsigned selectedFrequency) {
+  tft.fillRect(EQ_GRAPH_X, EQ_GRAPH_Y, EQ_GRAPH_W + 1, EQ_GRAPH_H + 1, COL_PANEL);
+  tft.drawRect(EQ_GRAPH_X, EQ_GRAPH_Y, EQ_GRAPH_W + 1, EQ_GRAPH_H + 1, COL_STROKE);
+  tft.drawFastHLine(EQ_GRAPH_X, EQ_GRAPH_Y + EQ_GRAPH_H / 2, EQ_GRAPH_W, COL_STROKE);
+  for (int offset : eqTickOffsets) {
+    tft.drawFastVLine(EQ_GRAPH_X + offset, EQ_GRAPH_Y, EQ_GRAPH_H, COL_STROKE);
+  }
+  const int markerX = EQ_GRAPH_X + lroundf(log10f(selectedFrequency / 20.0f) * EQ_GRAPH_W / 3.0f);
+  tft.drawFastVLine(markerX, EQ_GRAPH_Y, EQ_GRAPH_H, COL_DIM);
+  const int centerY = EQ_GRAPH_Y + EQ_GRAPH_H / 2;
+  if (eqPresets.flat) {
+    tft.drawFastHLine(EQ_GRAPH_X, centerY, EQ_GRAPH_W + 1, COL_ACCENT);
+    return;
+  }
+
+  CydEqualizer equalizer;
+  equalizer.configure(cydEqPlaybackSettings(eqPresets));
+  int previousY = centerY;
+  constexpr int samples = 92;
+  const float frequencyStep = powf(1000.0f, 1.0f / samples);
+  float frequency = 20.0f;
+  int previousX = EQ_GRAPH_X;
+  for (int i = 0; i <= samples; ++i) {
+    const int x = EQ_GRAPH_X + i * EQ_GRAPH_W / samples;
+    const float gain = constrain(equalizer.responseDb(frequency), -EQ_GRAPH_MAX_DB, EQ_GRAPH_MAX_DB);
+    const int y = centerY - lroundf(gain * EQ_GRAPH_H / (2.0f * EQ_GRAPH_MAX_DB));
+    if (i) tft.drawLine(previousX, previousY, x, y, COL_ACCENT);
+    previousX = x;
+    previousY = y;
+    frequency *= frequencyStep;
+  }
+}
+
+static void updateEqPageDynamic() {
+  if (!eqRedraw) return;
+  const uint8_t redraw = eqRedraw;
+  eqRedraw = 0;
+  const auto &settings = eqPresets.slots[eqPresets.active];
+  const auto &band = settings.bands[eqSelectedBand];
+  tft.startWrite();
+
+  if (redraw & EQ_REDRAW_PRESETS) {
+    drawActionButton(65, 4, 43, 25, "Flat", eqPresets.flat);
+    drawActionButton(112, 4, 24, 25, "A", eqPresets.active == 0);
+    drawActionButton(139, 4, 24, 25, "B", eqPresets.active == 1);
+  }
+  char value[16];
+  if (redraw & EQ_REDRAW_ATTENUATION) {
+    formatEqDb(value, sizeof(value), -static_cast<int>(settings.attenuationHalfDb), false);
+    drawEqControl(value, EQ_ATTENUATION_Y, settings.attenuationHalfDb < cydEqMaxAttenuationHalfDb,
+                  settings.attenuationHalfDb != 0);
+  }
+  if (redraw & EQ_REDRAW_GRAPH) drawEqGraph(band.frequency);
+  if (redraw & EQ_REDRAW_BANDS) {
+    constexpr const char *labels[] = {"Low", "Mid 1", "Mid 2", "Mid 3", "High"};
+    for (unsigned i = 0; i < cydEqBandCount; ++i) {
+      drawActionButton(EQ_BAND_X + i * EQ_BAND_STEP, EQ_BAND_Y, EQ_BAND_W, EQ_BAND_H,
+                       labels[i], i == eqSelectedBand);
+    }
+  }
+  if (redraw & EQ_REDRAW_FREQUENCY) {
+    snprintf(value, sizeof(value), "%u Hz", band.frequency);
+    drawEqControl(value, EQ_ROW_Y, band.frequency > cydEqMinFrequency, band.frequency < cydEqMaxFrequency);
+  }
+  if (redraw & EQ_REDRAW_Q) {
+    snprintf(value, sizeof(value), "%u.%02u", band.qHundredths / 100u, band.qHundredths % 100u);
+    drawEqControl(value, EQ_ROW_Y + EQ_ROW_STEP, band.qHundredths > cydEqMinQ, band.qHundredths < cydEqMaxQ);
+  }
+  if (redraw & EQ_REDRAW_GAIN) {
+    formatEqDb(value, sizeof(value), band.gainHalfDb, true);
+    drawEqControl(value, EQ_ROW_Y + 2 * EQ_ROW_STEP, band.gainHalfDb > -cydEqGainLimitHalfDb,
+                  band.gainHalfDb < cydEqGainLimitHalfDb);
+  }
+  if (redraw & EQ_REDRAW_STATUS) {
+    tft.fillRect(68, 255, 104, 8, COL_PANEL);
+    tft.setTextColor(COL_TEXT, COL_PANEL);
+    if (eqSaveFailed) tft.drawCentreString("Couldn't save EQ", SCREEN_W / 2, 255, &fonts::Font0);
+  }
+  tft.endWrite();
+}
+
+static void drawEqPage() {
+  tft.fillScreen(COL_BG);
+  drawTopBar("WAV EQ");
+  drawNavBar();
+  drawCard(8, 41, 224, 225, true);
+
+  tft.setTextDatum(top_left);
+  tft.setTextColor(COL_TEXT, COL_PANEL);
+  tft.drawString("Attenuation", 18, EQ_ATTENUATION_Y + 5, lgfxFont(2));
+  tft.drawString("Frequency", 18, EQ_ROW_Y + 5, lgfxFont(2));
+  tft.drawString("Q", 18, EQ_ROW_Y + EQ_ROW_STEP + 5, lgfxFont(2));
+  tft.drawString("Gain", 18, EQ_ROW_Y + 2 * EQ_ROW_STEP + 5, lgfxFont(2));
+  tft.setTextColor(COL_DIM, COL_PANEL);
+  tft.drawString("+10", 13, EQ_GRAPH_Y - 2, 1);
+  tft.drawString("0", 23, EQ_GRAPH_Y + EQ_GRAPH_H / 2 - 3, 1);
+  tft.drawString("-10", 13, EQ_GRAPH_Y + EQ_GRAPH_H - 7, 1);
+  constexpr const char *tickLabels[] = {"20", "100", "1k", "10k", "20k"};
+  for (unsigned i = 0; i < 5; ++i) {
+    const int labelX = EQ_GRAPH_X + eqTickOffsets[i] - (i == 3 ? 12 : 0);
+    tft.drawCentreString(tickLabels[i], labelX, EQ_GRAPH_Y + EQ_GRAPH_H + 4, &fonts::Font0);
+  }
+
+  eqRedraw = EQ_REDRAW_ALL;
+  updateEqPageDynamic();
+  lastDrawnPage = PAGE_EQ;
+}
+
+static bool handleEqTouch(int x, int y) {
+  if (currentPage != PAGE_EQ) return false;
+  if (y >= 4 && y < 29) {
+    if (x >= 65 && x < 108) {
+      eqPresets.flat = !eqPresets.flat;
+      applyEqChange(EQ_REDRAW_PRESETS | EQ_REDRAW_GRAPH);
+      return true;
+    }
+    if ((x >= 112 && x < 136) || (x >= 139 && x < 163)) {
+      const uint8_t selected = x >= 139;
+      if (selected != eqPresets.active) {
+        eqPresets.active = selected;
+        applyEqChange(EQ_REDRAW_PRESETS | EQ_REDRAW_ATTENUATION | EQ_REDRAW_GRAPH | EQ_REDRAW_CONTROLS);
+      }
+      return true;
+    }
+  }
+  if (y >= EQ_BAND_Y && y < EQ_BAND_Y + EQ_BAND_H && x >= EQ_BAND_X) {
+    const int offset = x - EQ_BAND_X;
+    const unsigned selected = offset / EQ_BAND_STEP;
+    if (selected >= cydEqBandCount || offset % EQ_BAND_STEP >= EQ_BAND_W) return false;
+    if (eqSelectedBand != selected) {
+      eqSelectedBand = selected;
+      eqRedraw |= EQ_REDRAW_BANDS | EQ_REDRAW_GRAPH | EQ_REDRAW_CONTROLS;
+    }
+    return true;
+  }
+  const bool lower = x >= 91 && x < 119;
+  const bool raise = x >= 188 && x < 216;
+  if (!lower && !raise) return false;
+  CydEqSettings &settings = eqPresets.slots[eqPresets.active];
+  const CydEqSettings before = settings;
+  if (y >= EQ_ATTENUATION_Y && y < EQ_ATTENUATION_Y + EQ_ROW_H) {
+    const int attenuation = settings.attenuationHalfDb + (lower ? 1 : -1);
+    settings.attenuationHalfDb = constrain(attenuation, 0, static_cast<int>(cydEqMaxAttenuationHalfDb));
+    if (settings != before) applyEqChange(EQ_REDRAW_ATTENUATION);
+    return true;
+  }
+  const int rowOffset = y - EQ_ROW_Y;
+  if (rowOffset < 0 || rowOffset >= 3 * EQ_ROW_STEP || rowOffset % EQ_ROW_STEP >= EQ_ROW_H) return false;
+  auto &band = settings.bands[eqSelectedBand];
+  const int direction = raise ? 1 : -1;
+  const int row = rowOffset / EQ_ROW_STEP;
+  switch (row) {
+    case 0: {
+      constexpr float sixthOctave = 1.122462f;
+      const float next = raise ? band.frequency * sixthOctave : band.frequency / sixthOctave;
+      band.frequency = lroundf(next);
+      break;
+    }
+    case 1: {
+      const int step = band.qHundredths < 200 || (band.qHundredths == 200 && lower) ? 10 : 50;
+      band.qHundredths = std::max(cydEqMinQ, static_cast<int>(band.qHundredths) + direction * step);
+      break;
+    }
+    case 2: band.gainHalfDb += direction; break;
+  }
+  normalizeCydEqSettings(settings);
+  if (settings != before) {
+    uint8_t redraw = EQ_REDRAW_FREQUENCY << row;
+    if (row == 0 || (!eqPresets.flat && (row == 2 || band.gainHalfDb))) redraw |= EQ_REDRAW_GRAPH;
+    applyEqChange(redraw);
+  }
+  return true;
+}
+#endif
+
 static bool isSdBusy() {
 #if DESKBUDDY_SD_WAV
   return isMusicBusy(cydMusicState()) || cydMusicPage().loading;
@@ -3772,6 +4215,9 @@ void drawCurrentPageFull() {
     case PAGE_NOTES:   drawNotesPageFull(); break;
 #endif
     case PAGE_STATUS:  drawStatusPageFull(); break;
+#if DESKBUDDY_WIFI_PROFILES
+    case PAGE_WIFI_PROFILES: drawWifiProfilesPage(); break;
+#endif
     case PAGE_SD_FIRMWARE: drawSdFirmwarePage(); break;
 #if DESKBUDDY_HABITS
     case PAGE_HABITS:  drawHabitsPageFull(); break;
@@ -3781,6 +4227,9 @@ void drawCurrentPageFull() {
 #endif
 #if DESKBUDDY_SD_WAV
     case PAGE_AUDIO:   drawAudioPageFull(); break;
+#endif
+#if DESKBUDDY_WAV_EQ
+    case PAGE_EQ:     drawEqPage(); break;
 #endif
   }
 
@@ -3811,6 +4260,9 @@ void updateCurrentPageDynamic() {
     case PAGE_NOTES:   updateNotesDynamic(); break;
 #endif
     case PAGE_STATUS:  updateStatusDynamic(); break;
+#if DESKBUDDY_WIFI_PROFILES
+    case PAGE_WIFI_PROFILES: updateWifiProfilesStatus(); break;
+#endif
     case PAGE_SD_FIRMWARE: break;
 #if DESKBUDDY_HABITS
     case PAGE_HABITS:  updateHabitsDynamic(); break;
@@ -3820,6 +4272,9 @@ void updateCurrentPageDynamic() {
 #endif
 #if DESKBUDDY_SD_WAV
     case PAGE_AUDIO:   updateAudioDynamic(); break;
+#endif
+#if DESKBUDDY_WAV_EQ
+    case PAGE_EQ:     updateEqPageDynamic(); break;
 #endif
   }
 }
@@ -3934,6 +4389,13 @@ bool handleHomeTouch(int x, int y) {
       return true;
     }
 #endif
+#if DESKBUDDY_SD_WAV
+    if (homeWidgetSlots[slot] == HOME_WIDGET_CURRENT_TRACK) {
+      currentPage = PAGE_AUDIO;
+      pageDirty = true;
+      return true;
+    }
+#endif
 
   }
 
@@ -3949,7 +4411,35 @@ bool handleTimerDoneDialogTouch(int x, int y) {
 }
 
 bool handleStatusTouch(int x, int y) {
+#if DESKBUDDY_WIFI_PROFILES
+  if (currentPage == PAGE_WIFI_PROFILES) {
+    if (x >= 112 && x < 172 && y >= 4 && y < 29) {
+      currentPage = PAGE_STATUS;
+      pageDirty = true;
+      return true;
+    }
+    if (x >= 14 && x < 226 && y >= WIFI_PROFILE_ROW_Y) {
+      const int offset = y - WIFI_PROFILE_ROW_Y;
+      const size_t index = offset / WIFI_PROFILE_ROW_STEP;
+      if (index < sdWifiProfiles.count && offset % WIFI_PROFILE_ROW_STEP < WIFI_PROFILE_ROW_H) {
+        wifiProfileError = selectSdWifiProfile(index);
+        pageDirty = true;
+        return true;
+      }
+    }
+    return false;
+  }
+#endif
   if (currentPage != PAGE_STATUS) return false;
+
+#if DESKBUDDY_WIFI_PROFILES
+  if (x >= 8 && x < 116 && y >= STATUS_WIFI_Y && y < STATUS_WIFI_Y + 56) {
+    wifiProfileError = nullptr;
+    currentPage = PAGE_WIFI_PROFILES;
+    pageDirty = true;
+    return true;
+  }
+#endif
 
   if (x >= STATUS_SD_X && x < STATUS_SD_X + STATUS_SD_W && y >= 4 && y < 29) {
     currentPage = PAGE_SD_FIRMWARE;
@@ -4027,7 +4517,7 @@ static void handleAudioPage() {
   page += WEB_TABS_CSS;
   page += "</style></head><body><main>";
   appendWebTabs(page, true);
-  page += "<section><h1>Bluetooth audio</h1><p>Play focus timer chimes through a Bluetooth speaker or headphones.</p>"
+  page += "<section><h1>Bluetooth audio</h1><p>Play notification chimes through a Bluetooth speaker or headphones.</p>"
           "<form action='/audio' method='post'><label for='speaker'>Bluetooth device name</label>"
           "<input id='speaker' name='speaker' maxlength='248' value=\"";
   page += htmlEscape(speaker);
@@ -4254,6 +4744,9 @@ void handleRoot() {
     HOME_WIDGET_COUNTDOWN,
 #if DESKBUDDY_NOTES
     HOME_WIDGET_QUICK_NOTE,
+#endif
+#if DESKBUDDY_SD_WAV
+    HOME_WIDGET_CURRENT_TRACK,
 #endif
   };
   for (HomeWidgetType wt : wdgAllTypes) {
@@ -5126,76 +5619,39 @@ void setupWebServer() {
 // =========================================================
 // SETUP / LOOP
 // =========================================================
-static bool readSdWiFiConfig(File &file) {
+static bool readSdWifiProfiles(const char *preferred, SdWifiProfiles &profiles) {
+  CydSpiLock card(CydSpiDevice::Sd);
+  if (!mountCydSdCard(card)) return false;
+
+  File file = SD.open("/deskbuddy.ini", FILE_READ);
   char contents[1025];
-  const size_t size = file.size();
-  if (size == 0 || size >= sizeof(contents) || file.readBytes(contents, size) != size ||
-      memchr(contents, '\0', size)) return false;
+  const size_t size = file ? file.size() : 0;
+  const bool readable = file && !file.isDirectory() && size > 0 && size < sizeof(contents) &&
+      file.readBytes(contents, size) == size && !memchr(contents, '\0', size);
+  file.close();
+#if DESKBUDDY_SD_WAV
+  if (bluetoothSpeakerName.isEmpty()) SD.end();
+#else
+  SD.end();
+#endif
+  if (!readable) return false;
+
   contents[size] = '\0';
-
-  // Skip the optional UTF-8 BOM written by some text editors.
-  char *start = contents;
-  if (size >= 3 && memcmp(start, "\xEF\xBB\xBF", 3) == 0) start += 3;
-
-  String ssid;
-  String password;
-  bool inWifiSection = false;
-  bool hasPassword = false;
-  char *next = nullptr;
-  for (char *raw = strtok_r(start, "\n", &next); raw; raw = strtok_r(nullptr, "\n", &next)) {
-    String line(raw);
-    line.trim();
-    if (line.isEmpty() || line.startsWith("#") || line.startsWith(";")) continue;
-    if (line.startsWith("[")) {
-      inWifiSection = line.equalsIgnoreCase("[wifi]");
-      continue;
-    }
-
-    const int separator = line.indexOf('=');
-    if (!inWifiSection || separator < 0) continue;
-    String key = line.substring(0, separator);
-    String value = line.substring(separator + 1);
-    key.trim();
-    value.trim();
-    if (value.length() >= 2 && value.startsWith("\"") && value.endsWith("\"")) {
-      value = value.substring(1, value.length() - 1);
-    }
-    if (key.equalsIgnoreCase("ssid")) ssid = value;
-    if (key.equalsIgnoreCase("password")) {
-      password = value;
-      hasPassword = true;
-    }
-  }
-
-  const size_t length = password.length();
-  const bool validPassword = length == 0 || (length >= 8 && length <= 63) ||
-      (length == 64 && strspn(password.c_str(), "0123456789abcdefABCDEF") == length);
-  if (ssid.isEmpty() || ssid.length() > 32 || !hasPassword || !validPassword) return false;
-
-  sdWifiSsid = ssid;
-  sdWifiPassword = password;
-  return true;
+  return parseSdWifiProfiles(contents, preferred, profiles);
 }
 
 static void loadSdWiFiConfig() {
-  CydSpiLock card(CydSpiDevice::Sd);
-  if (mountCydSdCard(card)) {
-    File file = SD.open("/deskbuddy.ini", FILE_READ);
-    if (file && !file.isDirectory() && readSdWiFiConfig(file)) {
-      WiFi.persistent(false);
-      Serial.println("WiFi: using /deskbuddy.ini on SD card");
-    } else {
-      Serial.println("WiFi: /deskbuddy.ini missing or invalid; using compiled settings");
-    }
-    file.close();
-#if DESKBUDDY_SD_WAV
-    // Keep the card mounted for audio so playback can reuse the boot allocation.
-    if (bluetoothSpeakerName.isEmpty()) SD.end();
+#if DESKBUDDY_WIFI_PROFILES
+  const String preferred = prefs.isKey("wifiProfile") ? prefs.getString("wifiProfile") : String();
+  const char *label = preferred.c_str();
 #else
-    SD.end();
+  const char *label = nullptr;
 #endif
+  if (readSdWifiProfiles(label, sdWifiProfiles)) {
+    WiFi.persistent(false);
+    Serial.println("WiFi: using /deskbuddy.ini on SD card");
   } else {
-    Serial.println("WiFi: SD card unavailable; using compiled settings");
+    Serial.println("WiFi: using compiled settings");
   }
 }
 
@@ -5240,10 +5696,10 @@ void beginWiFiConnect() {
 #else
   WiFi.setSleep(false);
 #endif
-  if (sdWifiSsid.isEmpty()) {
-    WiFi.begin(WIFI_SSID, WIFI_PASS);
+  if (sdWifiProfiles.count) {
+    WiFi.begin(sdWifiProfiles.ssid, sdWifiProfiles.password);
   } else {
-    WiFi.begin(sdWifiSsid.c_str(), sdWifiPassword.c_str());
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
   }
   wifiConnectInProgress = true;
   wifiConnectStartedMs = millis();
@@ -5296,6 +5752,27 @@ void setWifiEnabled(bool enabled) {
   pageDirty = true;
 }
 
+#if DESKBUDDY_WIFI_PROFILES
+static const char *selectSdWifiProfile(size_t index) {
+  if (index == sdWifiProfiles.selected && wifiEnabled && WiFi.status() == WL_CONNECTED) return nullptr;
+  const char *wanted = sdWifiProfiles.labels[index];
+  SdWifiProfiles replacement;
+  if (!readSdWifiProfiles(wanted, replacement) || strcasecmp(wanted, replacement.labels[replacement.selected]) != 0) {
+    return "Profile unavailable. Check deskbuddy.ini and restart.";
+  }
+  const String saved = prefs.isKey("wifiProfile") ? prefs.getString("wifiProfile") : String();
+  if (saved != wanted && prefs.putString("wifiProfile", wanted) != strlen(wanted)) {
+    return "Could not save Wi-Fi profile.";
+  }
+  sdWifiProfiles = replacement;
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_OFF);
+  if (wifiEnabled) beginWiFiConnect();
+  else setWifiEnabled(true);
+  return nullptr;
+}
+#endif
+
 void setup() {
   Serial.begin(115200);
 
@@ -5303,6 +5780,9 @@ void setup() {
   digitalWrite(27, HIGH);
 
   loadStoredSettings();
+#if DESKBUDDY_WAV_EQ
+  loadEqPresets();
+#endif
 #if DESKBUDDY_BLUETOOTH
   bluetoothSpeakerName = prefs.getString("btSpeaker", "");
 #endif
@@ -5343,6 +5823,10 @@ void setup() {
                "pool.ntp.org", "time.google.com", "time.cloudflare.com");
   waitForNtpTime();
 
+#if DESKBUDDY_NWS_ALERTS
+  // Make the first alert check before starting the Bluetooth stack.
+  String startupWeatherAlert = updateNwsAlerts(LAT, LNG, hasTlsBufferSpace());
+#endif
 #if DESKBUDDY_WEATHER_METRICS
   updateWeatherMetrics();
 #endif
@@ -5376,6 +5860,10 @@ void setup() {
   drawCurrentPageFull();
   updateCurrentPageDynamic();
 
+#if DESKBUDDY_NWS_ALERTS
+  showNewWeatherAlert(std::move(startupWeatherAlert));
+#endif
+
   lastClockTick = millis();
   lastDataTick = millis();
 
@@ -5393,12 +5881,30 @@ void loop() {
 #endif
 
   server.handleClient();
+#if DESKBUDDY_WAV_EQ
+  updateEqSave();
+#endif
   cleanUpSdUpload();
   updateWiFiConnectionState();
   updateFocusTimerState();
   updateTimerDoneDialogState();
   handleAutoSleep();
   updateAmbientLight();
+
+#if DESKBUDDY_NWS_ALERTS
+  if (millis() - lastNwsCheckMs >= 5000) {
+    lastNwsCheckMs = millis();
+#if DESKBUDDY_SD_WAV
+    if (!isMusicBusy(cydMusicState()))
+#endif
+    {
+      showNewWeatherAlert(updateNwsAlerts(LAT, LNG, hasTlsBufferSpace()));
+    }
+  }
+#if DESKBUDDY_BLUETOOTH
+  if (weatherAlertNeedsChime && playBluetoothChime()) weatherAlertNeedsChime = false;
+#endif
+#endif
 
   int tx = 0, ty = 0;
   if (touchNewPress(tx, ty)) {
@@ -5415,6 +5921,19 @@ void loop() {
       }
       return;
     }
+
+#if DESKBUDDY_NWS_ALERTS
+    if (!weatherAlertText.isEmpty()) {
+      weatherAlertText.clear();
+#if DESKBUDDY_BLUETOOTH
+      weatherAlertNeedsChime = false;
+#endif
+      displayedReminderSeconds = REMINDER_REDRAW;
+      applyDisplayBacklight();
+      pageDirty = true;
+      return;
+    }
+#endif
 
     if (handleTimerDoneDialogTouch(tx, ty)) {
       return;
@@ -5454,6 +5973,9 @@ void loop() {
 #if DESKBUDDY_SD_WAV
             && !handleAudioTouch(tx, ty)
 #endif
+#if DESKBUDDY_WAV_EQ
+            && !handleEqTouch(tx, ty)
+#endif
         ) {
           handleNavTouch(tx, ty);
         }
@@ -5470,9 +5992,6 @@ void loop() {
     {
 #if DESKBUDDY_WEATHER_METRICS
       updateWeatherMetrics();
-#endif
-#if DESKBUDDY_NWS_ALERTS
-      updateNwsAlerts(LAT, LNG, hasTlsBufferSpace());
 #endif
 #if DESKBUDDY_HOME_ASSISTANT
       ensureHaData();
@@ -5497,6 +6016,13 @@ void loop() {
     if (moveActive && moveAutoClose) dismissReminder(moveActive, lastMoveMs);
   }
 
+#if DESKBUDDY_NWS_ALERTS
+  if (!weatherAlertText.isEmpty()) {
+    drawReminderOverlay("Weather alert", weatherAlertText, false);
+    delay(10);
+    return;
+  }
+#endif
   if (eyeBreakActive) {
     drawReminderOverlay("Eye break", eyeBreakText, eyeBreakAutoClose);
   } else if (moveActive) {
@@ -5506,6 +6032,10 @@ void loop() {
     updateCurrentPageDynamic();
     pageDirty = false;
     dataDirty = false;
+#if DESKBUDDY_WAV_EQ
+  } else if (currentPage == PAGE_EQ && eqRedraw && !timerDoneDialogOpen) {
+    updateEqPageDynamic();
+#endif
   } else if (millis() - lastClockTick >= CLOCK_TICK_MS) {
     lastClockTick = millis();
     updateCurrentPageDynamic();

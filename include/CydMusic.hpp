@@ -23,6 +23,7 @@ struct CydMusicPage {
 bool requestCydMusicPage(const String &folder, size_t first);
 void updateCydMusicPage();
 const CydMusicPage &cydMusicPage();
+size_t copyCydMusicCurrentTrack(char *destination, size_t capacity);
 String cydMusicCurrentTrack();
 void playCydMusic(const String &path);
 void pauseCydMusic(bool pause);

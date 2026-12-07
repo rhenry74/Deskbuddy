@@ -21,6 +21,9 @@ extern "C" {
 
 #include "CydMusic.hpp"
 #include "CydSpi.hpp"
+#if DESKBUDDY_WAV_EQ
+#include "CydEqualizer.hpp"
+#endif
 
 #if DESKBUDDY_SD_MP3
 namespace {
@@ -120,6 +123,9 @@ String listingFolder;
 CydMusicPage page;
 File pageDirectory;
 size_t listingIndex = 0;
+String pageLookahead;
+bool pageLookaheadDirectory = false;
+bool resetPageDirectory = false;
 portMUX_TYPE trackLock = portMUX_INITIALIZER_UNLOCKED;
 char currentTrack[256] = {};
 
@@ -267,6 +273,12 @@ void startBufferedPlayback(const String &path) {
 
 CydMusicState streamWav(File &file, uint32_t remainingBytes, const String &path) {
   uint32_t chunk[256];
+#if DESKBUDDY_WAV_EQ
+  CydEqualizer equalizer;
+  uint32_t eqRevision;
+  CydEqSettings eqSettings = cydEqSettings(eqRevision);
+  equalizer.configure(eqSettings);
+#endif
   constexpr size_t chunkFrames = sizeof(chunk) / frameBytes;
   uint32_t remaining = remainingBytes / frameBytes;
   uint32_t lastProgress = millis();
@@ -289,6 +301,19 @@ CydMusicState streamWav(File &file, uint32_t remainingBytes, const String &path)
           return CydMusicState::PlaybackError;
         }
       }
+#if DESKBUDDY_WAV_EQ
+      // Flat playback only checks the revision before queuing the original PCM.
+      if (cydEqSettingsRevision() != eqRevision) {
+        const CydEqSettings nextSettings = cydEqSettings(eqRevision);
+        if (memcmp(eqSettings.bands, nextSettings.bands, sizeof(eqSettings.bands)) == 0) {
+          equalizer.setAttenuation(nextSettings.attenuationHalfDb);
+        } else {
+          equalizer.configure(nextSettings);
+        }
+        eqSettings = nextSettings;
+      }
+      if (equalizer.isProcessing()) equalizer.process(chunk, amount);
+#endif
       appendPcm(chunk, amount);
       remaining -= amount;
       if (remaining == 0) markPcmEnding();
@@ -782,19 +807,46 @@ void musicTask(void *) {
 
 bool requestCydMusicPage(const String &folder, size_t first) {
   if (page.loading || !folder.startsWith("/")) return false;
+  // Reuse the visible rows and keep reading from the saved directory cursor.
+  if (pageDirectory && !pageLookahead.isEmpty() && folder == listingFolder &&
+      first > page.first && first - page.first <= page.count) {
+    const size_t step = first - page.first;
+    page.count -= step;
+    for (size_t i = 0; i < page.count; ++i) {
+      page.paths[i] = std::move(page.paths[i + step]);
+      page.directories[i] = page.directories[i + step];
+    }
+    page.paths[page.count] = std::move(pageLookahead);
+    page.directories[page.count++] = pageLookaheadDirectory;
+    page.first = first;
+    page.hasMore = false;
+    page.loading = true;
+    return true;
+  }
+
   listingFolder = folder;
   if (listingFolder != folder) return false;
   page = CydMusicPage{};
   page.first = first;
   page.loading = true;
   listingIndex = 0;
+  resetPageDirectory = true;
   return true;
 }
 
 void updateCydMusicPage() {
-  if (!page.loading) return;
+  const bool playing = state.load() == CydMusicState::Playing;
+  if (!page.loading && (!pageDirectory || playing)) return;
+  if (playing && bufferedFrames() < ringFrames / 2) return;
+
   CydSpiLock card(CydSpiDevice::Sd, 0);
   if (!card) return;
+  if (resetPageDirectory || !page.loading) {
+    pageDirectory.close();
+    pageLookahead = "";
+    resetPageDirectory = false;
+    if (!page.loading) return;
+  }
   if (!pageDirectory) {
     if (mountCydSdCard(card)) pageDirectory = SD.open(listingFolder, FILE_READ);
     if (!pageDirectory || !pageDirectory.isDirectory()) {
@@ -805,7 +857,7 @@ void updateCydMusicPage() {
     page.available = true;
   }
 
-  const int batchSize = state.load() == CydMusicState::Playing ? 2 : 6;
+  const int batchSize = playing ? 1 : 6;
   for (int entry = 0; entry < batchSize; ++entry) {
     bool directory = false;
     String path = pageDirectory.getNextFileName(&directory);
@@ -815,6 +867,12 @@ void updateCydMusicPage() {
     if (browsable && listingIndex++ >= page.first) {
       if (page.count == cydMusicPageSize) {
         page.hasMore = true;
+        if (playing) {
+          pageLookahead = std::move(path);
+          pageLookaheadDirectory = directory;
+          page.loading = false;
+          return;
+        }
         break;
       }
       page.directories[page.count] = directory;
@@ -823,6 +881,7 @@ void updateCydMusicPage() {
     if (entry + 1 == batchSize) return;
   }
   pageDirectory.close();
+  pageLookahead = "";
   page.loading = false;
 }
 
@@ -830,11 +889,16 @@ const CydMusicPage &cydMusicPage() {
   return page;
 }
 
+size_t copyCydMusicCurrentTrack(char *destination, size_t capacity) {
+  portENTER_CRITICAL(&trackLock);
+  const size_t length = strlcpy(destination, currentTrack, capacity);
+  portEXIT_CRITICAL(&trackLock);
+  return length;
+}
+
 String cydMusicCurrentTrack() {
   char name[sizeof(currentTrack)];
-  portENTER_CRITICAL(&trackLock);
-  memcpy(name, currentTrack, sizeof(name));
-  portEXIT_CRITICAL(&trackLock);
+  copyCydMusicCurrentTrack(name, sizeof(name));
   return String(name);
 }
 
@@ -867,10 +931,11 @@ void updateCydMusicStart(bool receivingAudioRequests) {
   Serial.printf("SD audio: dashboard stack has %u bytes unused\n",
                 static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
 #endif
-  const UBaseType_t dashboardPriority = uxTaskPriorityGet(nullptr);
+  // WAV refills share the dashboard core and should run as soon as they are ready.
+  const UBaseType_t playbackPriority = uxTaskPriorityGet(nullptr) + (DESKBUDDY_SD_MP3 ? 0 : 1);
   constexpr unsigned stackBytes = 4096;
   constexpr BaseType_t playbackCore = DESKBUDDY_SD_MP3 ? 0 : 1;
-  if (xTaskCreatePinnedToCore(musicTask, "sd-music", stackBytes, nullptr, dashboardPriority, nullptr, playbackCore) != pdPASS) {
+  if (xTaskCreatePinnedToCore(musicTask, "sd-music", stackBytes, nullptr, playbackPriority, nullptr, playbackCore) != pdPASS) {
     Serial.println("SD audio: could not allocate the playback task");
     state = CydMusicState::OutOfMemory;
   }

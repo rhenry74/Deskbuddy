@@ -12,6 +12,10 @@
 #define DESKBUDDY_NOTES 1
 #endif
 
+#ifndef DESKBUDDY_WIFI_PROFILES
+#define DESKBUDDY_WIFI_PROFILES 0
+#endif
+
 #ifndef DESKBUDDY_BLUETOOTH
 #define DESKBUDDY_BLUETOOTH 1
 #endif
@@ -22,6 +26,14 @@
 
 #if DESKBUDDY_SD_WAV && !DESKBUDDY_BLUETOOTH
 #error "SD WAV playback requires Bluetooth audio."
+#endif
+
+#ifndef DESKBUDDY_WAV_EQ
+#define DESKBUDDY_WAV_EQ 0
+#endif
+
+#if DESKBUDDY_WAV_EQ && !DESKBUDDY_SD_WAV
+#error "The WAV equalizer requires SD playback."
 #endif
 
 #ifndef DESKBUDDY_SD_MP3

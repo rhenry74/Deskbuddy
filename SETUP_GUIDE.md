@@ -59,6 +59,20 @@ Insert the card into the CYD and reboot. DeskBuddy reads the file at startup and
 
 For an open network, use `password=`. Use double quotes to preserve spaces at the beginning or end of a value. Put comments on their own lines starting with `#` or `;`. The card stores the password as plain text.
 
+Builds with the **Wi-Fi profiles** feature enabled can read up to five named networks from the same file. Use unique profile names up to 24 characters and keep the file at or below 1 KiB.
+
+```ini
+[wifi Home]
+ssid=Home network
+password=Example home password
+
+[wifi Workshop]
+ssid=Workshop network
+password=Example workshop password
+```
+
+After rebooting, open **Info → Wi-Fi profiles** on the LCD and tap a profile to connect. DeskBuddy remembers that choice by name and tries it at startup. If the chosen profile is removed from the file, it tries the first valid one. An existing `[wifi]` section appears as **Default**.
+
 ---
 
 ## 3. Flash: PlatformIO CLI (USB)
@@ -182,6 +196,7 @@ The radio player accepts direct `http://` MP3 streams with HTTP or ICY responses
 | PlatformIO command | Features included |
 |---|---|
 | `pio run` | Standard build with Home Assistant, Habits, and SD WAV playback |
+| `pio run -e esp32dev-no-ha` | Habits, weather, and Bluetooth SD WAV playback with an LCD EQ tab, with Home Assistant disabled |
 | `pio run -e esp32dev-sd` | SD WAV playback, with Home Assistant and Habits disabled |
 | `pio run -e esp32dev-no-wav` | Home Assistant, Habits, SD WAV playback, and Bluetooth disabled |
 | `pio run -e esp32dev-no-weather` | Adds all four weather feeds to the features disabled in `esp32dev-no-wav` |
@@ -199,6 +214,7 @@ For a custom build, add the desired flags to the environment's `build_flags` in 
 - `-DDESKBUDDY_SD_WAV=0` removes the LCD Audio tab and SD playback. A custom build can still use Bluetooth for timer chimes.
 - `-DDESKBUDDY_SD_MP3=1` adds SD MP3 playback. Start from the `esp32dev-mp3` environment to inherit the decoder dependency and shared SD playback code.
 - `-DDESKBUDDY_BLUETOOTH=0` removes speaker pairing, Bluetooth settings, test tones, and timer chimes. Because SD WAV playback uses the Bluetooth speaker, it also defaults to off with this flag. Wi-Fi configuration from `deskbuddy.ini` is available in all builds.
+- `-DDESKBUDDY_WIFI_PROFILES=1` enables the LCD Wi-Fi selector and named profiles. The `esp32dev-no-ha` and `esp32dev-sd` profiles enable it, as do builds based on them.
 - `-DDESKBUDDY_FORECAST=0` removes Open-Meteo conditions, rain, wind, and UV.
 - `-DDESKBUDDY_SUN_TIMES=0` removes sunrise and sunset times.
 - `-DDESKBUDDY_KP_INDEX=0` removes NOAA's Kp index.
